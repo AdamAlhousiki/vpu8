@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 objs/
 *.o
 *.d
@@ -8,4 +9,9 @@ objs/
 *.bin
 *.list
 *.a
+.defs
 .DS_Store
+tools/pi_power
+docs/audit_*.md
+docs/brief_*.md
+docs/impl_*.md
