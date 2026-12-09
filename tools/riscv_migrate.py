@@ -75,9 +75,34 @@ PROGRAM_DEFAULTS = {
 }
 
 
+def _check_serial_busy(dev: str) -> None:
+    """Detect if another process (e.g., pi_play.py or my-install) already has `dev` open."""
+    import subprocess
+
+    try:
+        res = subprocess.run(["lsof", "-F", "pc", dev], capture_output=True, text=True, timeout=2.0)
+    except Exception:
+        return
+    if res.returncode != 0 or not res.stdout.strip():
+        return
+    holders: list[str] = []
+    cur_pid = ""
+    for line in res.stdout.splitlines():
+        if line.startswith("p"):
+            cur_pid = line[1:]
+        elif line.startswith("c") and cur_pid and int(cur_pid) != os.getpid():
+            holders.append(f"{line[1:]} (PID {cur_pid})")
+    if holders:
+        raise RuntimeError(
+            f"Serial port {dev} is already open by: {', '.join(holders)}.\n"
+            f"Close pi_play.py / my-install (Ctrl-C in that terminal) so it doesn't steal UART bytes, then retry."
+        )
+
+
 def _open_serial(dev: str, baud: int = 115200) -> int:
     if baud not in BAUD_MAP:
         raise ValueError(f"Unsupported baud rate: {baud}")
+    _check_serial_busy(dev)
     fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     attrs = termios.tcgetattr(fd)
     attrs[0] = 0

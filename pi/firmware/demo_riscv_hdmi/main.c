@@ -183,21 +183,20 @@ static void emit_checkpoint(void) {
         return;
     }
     uint32_t crc = rv32_crc32(last_ckpt_bytes, RV32_CKPT_BYTES);
-    char hex_buf[RV32_CKPT_BYTES * 2u + 1u];
+
+    /* Emit directly with uart_put8 so we never overflow libpi's internal printk buffer. */
+    printk("RV32_CKPT_BEGIN %u ", last_ckpt_tick);
     for (uint32_t i = 0u; i < RV32_CKPT_BYTES; i++) {
         uint8_t v = last_ckpt_bytes[i];
-        hex_buf[i * 2u]      = hex_digits[v >> 4];
-        hex_buf[i * 2u + 1u] = hex_digits[v & 0xFu];
+        uart_put8((uint8_t)hex_digits[v >> 4]);
+        uart_put8((uint8_t)hex_digits[v & 0xFu]);
     }
-    hex_buf[RV32_CKPT_BYTES * 2u] = '\0';
-
-    char crc_hex[9];
+    uart_put8((uint8_t)' ');
     for (int i = 7; i >= 0; i--) {
-        crc_hex[7 - i] = hex_digits[(crc >> (uint32_t)(i * 4)) & 0xFu];
+        uart_put8((uint8_t)hex_digits[(crc >> (uint32_t)(i * 4)) & 0xFu]);
     }
-    crc_hex[8] = '\0';
-
-    printk("RV32_CKPT_BEGIN %u %s %s RV32_CKPT_END\n", last_ckpt_tick, hex_buf, crc_hex);
+    printk(" RV32_CKPT_END\n");
+    uart_flush_tx();
 }
 
 static uint32_t build_restore_stream(const uint8_t ckpt_bytes[RV32_CKPT_BYTES]) {
