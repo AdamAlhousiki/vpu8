@@ -12,6 +12,7 @@ objs/
 .defs
 .DS_Store
 tools/pi_power
+tools/vt_decode
 docs/audit_*.md
 docs/brief_*.md
 docs/impl_*.md

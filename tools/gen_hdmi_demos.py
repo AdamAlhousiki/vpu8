@@ -33,11 +33,16 @@ from vpu8.h264 import (
 from vpu8.life import build_life_program, make_hdmi_life_world
 from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
 from vpu8.riscv import (
+    RV32_CKPT_BYTES,
+    RV32_NUM_STATE_BITS,
+    RV32Checkpoint,
     build_rv32_netlist,
     compile_rv32_to_h264,
     make_rv32_decrypt,
     make_rv32_fibonacci,
     make_rv32_primes,
+    render_checkpoint_planes,
+    resume_boot_frame,
 )
 from vpu8.runtime.pi import _lz_encode
 from vpu8.verilog import compile_verilog_to_h264, make_7seg_visual_layout
@@ -738,6 +743,7 @@ def _assert_rv32_layout(
 def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) -> None:
     num_words = 32
     w8 = width // 8
+    mb_w = width // 16
 
     nl = build_rv32_netlist(num_words)
     prog = compile_rv32_to_h264(nl, width=width, height=height)
@@ -751,6 +757,12 @@ def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) ->
     assert len(nl.state_layout["HALTED"]) == 1
 
     num_state = nl.num_state_bits
+    assert num_state == RV32_NUM_STATE_BITS, f"Expected {RV32_NUM_STATE_BITS} state bits, got {num_state}"
+    for s_idx in range(num_state):
+        assert prog.state_coords[s_idx] == (s_idx % w8, s_idx // w8), (
+            f"State bit {s_idx} coords {prog.state_coords[s_idx]} != ({s_idx % w8}, {s_idx // w8})"
+        )
+
     ram_rows_px = ((num_words * 32) // w8) * 8
     state_rows_px = ((num_state + w8 - 1) // w8) * 8
 
@@ -769,11 +781,95 @@ def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) ->
     init_primes = sps_pps + prog.boot_frame(words_primes)
     loop_bytes = prog.loop_bytes
 
-    init_decrypt_lz = _lz_encode(init_decrypt)
-    init_fib_lz = _lz_encode(init_fib)
-    init_primes_lz = _lz_encode(init_primes)
+    # Base zeroed-state IDR Frame 0 RBSP for live CPU checkpoint restore ([L])
+    zero_ckpt = RV32Checkpoint(state_bits=[0] * num_state, tick=0, source="template")
+    boot_zero = resume_boot_frame(prog, zero_ckpt, color_tint=True)
+    nals_zero = split_annex_b(boot_zero)
+    assert len(nals_zero) == 3, f"Expected 3 NALs (SPS+PPS+IDR), got {len(nals_zero)}"
+    assert (nals_zero[0][0] & 0x1F) == 7 and (nals_zero[1][0] & 0x1F) == 8
+    assert nals_zero[2][0] == 0x65, f"Expected IDR NAL header 0x65, got {nals_zero[2][0]:#x}"
+    assert boot_zero.startswith(sps_pps)
+
+    idr_rbsp = ebsp_to_rbsp(nals_zero[2][1:])
+    assert sps_pps + b"\x00\x00\x00\x01\x65" + rbsp_to_ebsp(idr_rbsp) == boot_zero
+
+    # Locate exact byte offset of MB 0 and verify exact 386-byte stride across all 400 state MBs
+    base_y, base_cb, base_cr = render_checkpoint_planes(prog, zero_ckpt, color_tint=True)
+    probe0_y = base_y.copy()
+    probe0_y[0, 0] = 0x55
+    probe0_nals = split_annex_b(
+        encode_idr_ipcm_frame(prog.sps, probe0_y, cb_plane=base_cb, cr_plane=base_cr, frame_num=0, poc_lsb=0, pps=prog.pps)
+    )
+    probe0_rbsp = ebsp_to_rbsp(probe0_nals[0][1:])
+    diffs0 = [i for i, (a, b) in enumerate(zip(idr_rbsp, probe0_rbsp)) if a != b]
+    assert len(diffs0) == 1, f"Expected 1 diff byte for MB 0, got {diffs0}"
+    idr_mb0_off = diffs0[0]
+    idr_mb_stride = 386
+
+    state_mb_rows = ((num_state + w8 - 1) // w8 + 1) // 2  # 10 MB rows = 400 MBs
+    num_state_mbs = state_mb_rows * mb_w
+    probe_all_y = base_y.copy()
+    for my in range(state_mb_rows):
+        for mx in range(mb_w):
+            probe_all_y[my * 16, mx * 16] = 0x55
+    probe_all_nals = split_annex_b(
+        encode_idr_ipcm_frame(prog.sps, probe_all_y, cb_plane=base_cb, cr_plane=base_cr, frame_num=0, poc_lsb=0, pps=prog.pps)
+    )
+    probe_all_rbsp = ebsp_to_rbsp(probe_all_nals[0][1:])
+    diffs_all = [i for i, (a, b) in enumerate(zip(idr_rbsp, probe_all_rbsp)) if a != b]
+    expected_offs = [idr_mb0_off + m * idr_mb_stride for m in range(num_state_mbs)]
+    assert diffs_all == expected_offs, (
+        f"IDR MB stride mismatch: expected {num_state_mbs} MBs at {idr_mb0_off}+m*{idr_mb_stride}"
+    )
+
+    # Verify C-style RBSP patcher matches resume_boot_frame(prog, ckpt) BIT-FOR-BIT!
+    mid_bits = nl.make_initial_state(words_fib)
+    for _ in range(13):
+        mid_bits = nl.eval_tick(mid_bits)
+    ckpt_decrypt = RV32Checkpoint(nl.make_initial_state(words_decrypt), tick=0, source="decrypt")
+    ckpt_fib = RV32Checkpoint(nl.make_initial_state(words_fib), tick=0, source="fib")
+    ckpt_primes = RV32Checkpoint(nl.make_initial_state(words_primes), tick=0, source="primes")
+    test_ckpts = [
+        ckpt_decrypt,
+        ckpt_fib,
+        ckpt_primes,
+        RV32Checkpoint(mid_bits, tick=13, source="mid_exec"),
+        RV32Checkpoint([1] * num_state, tick=99, source="all_ones"),
+        RV32Checkpoint([i & 1 for i in range(num_state)], tick=42, source="alt"),
+    ]
+    for ckpt in test_ckpts:
+        raw_ckpt = ckpt.to_bytes()
+        patched = bytearray(idr_rbsp)
+        for s_idx in range(num_state):
+            bit = (raw_ckpt[s_idx >> 3] >> (s_idx & 7)) & 1
+            px_val = 127 if bit else 0
+            gx = s_idx % w8
+            gy = s_idx // w8
+            mx = gx >> 1
+            my = gy >> 1
+            qx = gx & 1
+            qy = gy & 1
+            luma_off = idr_mb0_off + (my * mb_w + mx) * idr_mb_stride
+            row_patch = bytes([px_val]) * 8
+            for r in range(8):
+                row_off = luma_off + (qy * 8 + r) * 16 + qx * 8
+                patched[row_off : row_off + 8] = row_patch
+        rebuilt = sps_pps + b"\x00\x00\x00\x01\x65" + rbsp_to_ebsp(bytes(patched))
+        expected = resume_boot_frame(prog, ckpt, color_tint=True)
+        assert rebuilt == expected, f"RV32 IDR RBSP patch mismatch for checkpoint {ckpt.source!r}"
+        if ckpt.source == "decrypt":
+            assert rebuilt == init_decrypt
+        elif ckpt.source == "fib":
+            assert rebuilt == init_fib
+        elif ckpt.source == "primes":
+            assert rebuilt == init_primes
+
+    idr_rbsp_lz = _lz_encode(idr_rbsp)
     loop_lz = _lz_encode(loop_bytes)
-    max_init_len = max(len(init_decrypt), len(init_fib), len(init_primes))
+    prog_ckpt_decrypt = ckpt_decrypt.to_bytes()
+    prog_ckpt_fib = ckpt_fib.to_bytes()
+    prog_ckpt_primes = ckpt_primes.to_bytes()
+    max_init_len = len(sps_pps) + 5 + (len(idr_rbsp) * 3) // 2 + 64
 
     content = (
         "#pragma once\n"
@@ -781,28 +877,36 @@ def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) ->
         f"#define RV32_WIDTH {width}u\n"
         f"#define RV32_HEIGHT {height}u\n"
         f"#define RV32_W8 {w8}u\n"
+        f"#define RV32_MB_W {mb_w}u\n"
         f"#define RV32_NUM_WORDS {num_words}u\n"
+        f"#define RV32_NUM_STATE_BITS {num_state}u\n"
+        f"#define RV32_CKPT_BYTES {RV32_CKPT_BYTES}u\n"
         f"#define RV32_LOOP_FRAMES {prog.loop_frames}u\n"
         f"#define RV32_LOOP_LEN {len(loop_bytes)}u\n"
         f"#define RV32_RAM_BASE_IDX {ram_base_idx}u\n"
         f"#define RV32_REG_BASE_IDX {reg_base_idx}u\n"
         f"#define RV32_RAM_ROWS_PX {ram_rows_px}u\n"
         f"#define RV32_STATE_ROWS_PX {state_rows_px}u\n\n"
-        f"#define RV32_INIT_DECRYPT_LEN {len(init_decrypt)}u\n"
+        f"#define RV32_SPS_PPS_LEN {len(sps_pps)}u\n"
+        f"#define RV32_IDR_RBSP_LEN {len(idr_rbsp)}u\n"
+        f"#define RV32_IDR_MB0_OFF {idr_mb0_off}u\n"
+        f"#define RV32_IDR_MB_STRIDE {idr_mb_stride}u\n"
+        f"#define RV32_MAX_INIT_LEN {max_init_len}u\n\n"
         f"#define RV32_DECRYPT_WORD {decrypt_word}u\n"
-        f"#define RV32_DECRYPT_NWORDS {decrypt_nwords}u\n\n"
-        f"#define RV32_INIT_FIB_LEN {len(init_fib)}u\n"
+        f"#define RV32_DECRYPT_NWORDS {decrypt_nwords}u\n"
         f"#define RV32_FIB_WORD {fib_word}u\n"
-        f"#define RV32_FIB_COUNT {fib_count}u\n\n"
-        f"#define RV32_INIT_PRIMES_LEN {len(init_primes)}u\n"
+        f"#define RV32_FIB_COUNT {fib_count}u\n"
         f"#define RV32_PRIMES_WORD {primes_word}u\n"
         f"#define RV32_PRIMES_COUNT {primes_count}u\n\n"
-        f"#define RV32_MAX_INIT_LEN {max_init_len}u\n\n"
-        + _c_array("rv32_init_decrypt_lz", init_decrypt_lz)
+        + _c_array("rv32_sps_pps", sps_pps)
         + "\n"
-        + _c_array("rv32_init_fib_lz", init_fib_lz)
+        + _c_array("rv32_idr_rbsp_lz", idr_rbsp_lz)
         + "\n"
-        + _c_array("rv32_init_primes_lz", init_primes_lz)
+        + _c_array("rv32_prog_ckpt_decrypt", prog_ckpt_decrypt)
+        + "\n"
+        + _c_array("rv32_prog_ckpt_fib", prog_ckpt_fib)
+        + "\n"
+        + _c_array("rv32_prog_ckpt_primes", prog_ckpt_primes)
         + "\n"
         + _c_array("rv32_loop_lz", loop_lz)
         + "\n"
@@ -815,14 +919,22 @@ def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) ->
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         f.write(content)
+    total_lz = (
+        len(sps_pps)
+        + len(idr_rbsp_lz)
+        + len(prog_ckpt_decrypt)
+        + len(prog_ckpt_fib)
+        + len(prog_ckpt_primes)
+        + len(loop_lz)
+    )
     print(
         f"wrote {out_path} ({width}x{height}, {prog.loop_frames}f/tick, "
-        f"{nl.num_state_bits} state bits, {nl.num_comb_gates} comb gates):\n"
-        f"  init_decrypt={len(init_decrypt)}B (lz {len(init_decrypt_lz)}B), "
-        f"init_fib={len(init_fib)}B (lz {len(init_fib_lz)}B), "
-        f"init_primes={len(init_primes)}B (lz {len(init_primes_lz)}B)\n"
+        f"{nl.num_state_bits} state bits, {nl.num_comb_gates} comb gates, "
+        f"{num_state_mbs} MBs @ {idr_mb0_off}+m*{idr_mb_stride}, 6/6 IDR patch bit-exact):\n"
+        f"  sps_pps={len(sps_pps)}B, idr_rbsp={len(idr_rbsp)}B (lz {len(idr_rbsp_lz)}B), "
+        f"3x prog_ckpt=600B\n"
         f"  loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
-        f"total_lz={len(init_decrypt_lz) + len(init_fib_lz) + len(init_primes_lz) + len(loop_lz)}B"
+        f"total_embedded={total_lz}B"
     )
 
 

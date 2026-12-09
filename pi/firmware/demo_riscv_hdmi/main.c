@@ -53,6 +53,7 @@ static h264_engine_t eng;
 static hdmi_fb_t fb;
 
 static uint8_t *init_buf;
+static uint8_t *idr_rbsp_buf;
 static uint8_t *loop_buf;
 static uint8_t *last_y_copy;
 
@@ -67,6 +68,11 @@ static int xray_mode = 0;
 static int paused = 0;
 static int has_last_frame = 0;
 static int force_present = 0;
+
+static uint8_t  last_ckpt_bytes[RV32_CKPT_BYTES];
+static uint32_t last_ckpt_tick = 0u;
+static int has_ckpt = 0;
+static int preserve_cipher_words = 0;
 
 static uint32_t t_boot = 0u;
 static uint32_t fps_last_us = 0u;
@@ -136,6 +142,132 @@ static void decode_rv32_state(const uint8_t *y, uint32_t stride, uint32_t width,
             }
         }
         st->regs[r] = val;
+    }
+}
+
+/* ---- Live CPU Checkpoint (1,595 bits -> 200B + IEEE CRC32) & Restore ---- */
+
+static uint32_t rv32_crc32(const uint8_t *data, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (uint32_t b = 0u; b < 8u; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static void sample_ckpt_bits(const uint8_t *y, uint32_t stride, uint32_t width, uint32_t height,
+                             uint8_t out_bytes[RV32_CKPT_BYTES]) {
+    memset(out_bytes, 0, RV32_CKPT_BYTES);
+    uint32_t gx = 0u, gy = 0u;
+    for (uint32_t s = 0u; s < RV32_NUM_STATE_BITS; s++) {
+        uint32_t px = gx * 8u + 4u;
+        uint32_t py = gy * 8u + 4u;
+        if (px < width && py < height && y[(size_t)py * stride + px] >= 64u) {
+            out_bytes[s >> 3] |= (uint8_t)(1u << (s & 7u));
+        }
+        if (++gx == RV32_W8) {
+            gx = 0u;
+            gy++;
+        }
+    }
+}
+
+static void emit_checkpoint(void) {
+    static const char hex_digits[] = "0123456789ABCDEF";
+    if (!has_ckpt) {
+        printk("RV32_CKPT_ERR: no_frame\n");
+        return;
+    }
+    uint32_t crc = rv32_crc32(last_ckpt_bytes, RV32_CKPT_BYTES);
+
+    /* Emit directly with uart_put8 so we never overflow libpi's internal printk buffer. */
+    printk("RV32_CKPT_BEGIN %u ", last_ckpt_tick);
+    for (uint32_t i = 0u; i < RV32_CKPT_BYTES; i++) {
+        uint8_t v = last_ckpt_bytes[i];
+        uart_put8((uint8_t)hex_digits[v >> 4]);
+        uart_put8((uint8_t)hex_digits[v & 0xFu]);
+    }
+    uart_put8((uint8_t)' ');
+    for (int i = 7; i >= 0; i--) {
+        uart_put8((uint8_t)hex_digits[(crc >> (uint32_t)(i * 4)) & 0xFu]);
+    }
+    printk(" RV32_CKPT_END\n");
+    uart_flush_tx();
+}
+
+static uint32_t build_restore_stream(const uint8_t ckpt_bytes[RV32_CKPT_BYTES]) {
+    uint32_t gx = 0u, gy = 0u;
+    for (uint32_t s = 0u; s < RV32_NUM_STATE_BITS; s++) {
+        uint8_t px_val = ((ckpt_bytes[s >> 3] >> (s & 7u)) & 1u) ? 127u : 0u;
+        uint32_t mx = gx >> 1;
+        uint32_t my = gy >> 1;
+        uint32_t qx = gx & 1u;
+        uint32_t qy = gy & 1u;
+        uint32_t mb_idx = my * RV32_MB_W + mx;
+        uint8_t *luma = idr_rbsp_buf + RV32_IDR_MB0_OFF + mb_idx * RV32_IDR_MB_STRIDE;
+        for (uint32_t r = 0u; r < 8u; r++) {
+            uint8_t *dst = luma + (qy * 8u + r) * 16u + (qx * 8u);
+            for (uint32_t c = 0u; c < 8u; c++) {
+                dst[c] = px_val;
+            }
+        }
+        if (++gx == RV32_W8) {
+            gx = 0u;
+            gy++;
+        }
+    }
+
+    memcpy(init_buf, rv32_sps_pps, RV32_SPS_PPS_LEN);
+    uint32_t pos = RV32_SPS_PPS_LEN;
+    init_buf[pos++] = 0x00u;
+    init_buf[pos++] = 0x00u;
+    init_buf[pos++] = 0x00u;
+    init_buf[pos++] = 0x01u;
+    init_buf[pos++] = 0x65u;
+
+    uint32_t zeros = 0u;
+    for (uint32_t i = 0u; i < RV32_IDR_RBSP_LEN; i++) {
+        uint8_t b = idr_rbsp_buf[i];
+        if (zeros >= 2u && b <= 0x03u) {
+            init_buf[pos++] = 0x03u;
+            zeros = 0u;
+        }
+        init_buf[pos++] = b;
+        if (b == 0x00u) {
+            zeros++;
+        } else {
+            zeros = 0u;
+        }
+    }
+    return pos;
+}
+
+static int hex_nibble(uint8_t ch) {
+    if (ch >= (uint8_t)'0' && ch <= (uint8_t)'9') return (int)(ch - (uint8_t)'0');
+    if (ch >= (uint8_t)'A' && ch <= (uint8_t)'F') return (int)(ch - (uint8_t)'A' + 10u);
+    if (ch >= (uint8_t)'a' && ch <= (uint8_t)'f') return (int)(ch - (uint8_t)'a' + 10u);
+    return -1;
+}
+
+static int uart_read_hex_nibble(uint32_t timeout_us) {
+    uint32_t t0 = timer_get_usec();
+    for (;;) {
+        if (uart_has_data()) {
+            uint8_t ch = uart_get8();
+            if (ch == (uint8_t)' ' || ch == (uint8_t)'\t' ||
+                ch == (uint8_t)'\r' || ch == (uint8_t)'\n') {
+                t0 = timer_get_usec();
+                continue;
+            }
+            return hex_nibble(ch);
+        }
+        if ((uint32_t)(timer_get_usec() - t0) >= timeout_us) {
+            return -2;
+        }
     }
 }
 
@@ -698,8 +830,8 @@ static void render_dashboard(const uint8_t *y, uint32_t stride, uint32_t w, uint
     /* ---- 7. Bottom Control Bar (y=448..479) ---- */
     hdmi_draw_hline(&fb, 0u, 448u, 640u, COL_BORDER);
     hdmi_fill_rect(&fb, 0u, 449u, 640u, 31u, COL_HEADER_BG);
-    hdmi_draw_text(&fb, 52u, 460u,
-                   "KEYS: [1]DECRYPT [2]FIB [3]PRIMES [X]XRAY [SPC]PAUSE [S]STEP [R]RST",
+    hdmi_draw_text(&fb, 40u, 460u,
+                   "KEYS: [1]DEC [2]FIB [3]PRM [X]XRAY [SPC]PAU [S]STP [R]RST [C]CKP [L]LD",
                    COL_TEXT_DIM, HDMI_BG_TRANSPARENT, 1u);
 
     hdmi_flip(&fb);
@@ -764,6 +896,11 @@ static void on_frame(const uint8_t *y, uint32_t stride, uint32_t slice_h,
     last_sub_frame = 0u;
 
     decode_rv32_state(y, stride, w, h, &cur_state);
+    if (SMOKE_TICKS == 0u) {
+        sample_ckpt_bits(y, stride, w, h, last_ckpt_bytes);
+        last_ckpt_tick = tick;
+        has_ckpt = 1;
+    }
 
     uint32_t out_word = 0u, out_nwords = 0u;
     prog_output_range(active_prog, &out_word, &out_nwords);
@@ -779,10 +916,11 @@ static void on_frame(const uint8_t *y, uint32_t stride, uint32_t slice_h,
         memset(ram_changed_age, 0, sizeof(ram_changed_age));
         memcpy(prev_regs, cur_state.regs, sizeof(prev_regs));
         memcpy(prev_ram, cur_state.ram, sizeof(prev_ram));
-        if (active_prog == PROG_DECRYPT) {
+        if (active_prog == PROG_DECRYPT && !preserve_cipher_words) {
             memcpy(init_cipher_words, &cur_state.ram[RV32_DECRYPT_WORD],
                    sizeof(init_cipher_words));
         }
+        preserve_cipher_words = 0;
         has_prev_state = 1;
         out_changed = 1;
     } else {
@@ -825,29 +963,14 @@ static void on_frame(const uint8_t *y, uint32_t stride, uint32_t slice_h,
     }
 }
 
+static const uint8_t *program_init_ckpt(uint32_t prog) {
+    if (prog == PROG_FIB)    return rv32_prog_ckpt_fib;
+    if (prog == PROG_PRIMES) return rv32_prog_ckpt_primes;
+    return rv32_prog_ckpt_decrypt;
+}
+
 static uint32_t decode_program_init(uint32_t prog) {
-    const uint8_t *src;
-    uint32_t src_len;
-    uint32_t dst_len;
-
-    if (prog == PROG_FIB) {
-        src = rv32_init_fib_lz;
-        src_len = sizeof(rv32_init_fib_lz);
-        dst_len = RV32_INIT_FIB_LEN;
-    } else if (prog == PROG_PRIMES) {
-        src = rv32_init_primes_lz;
-        src_len = sizeof(rv32_init_primes_lz);
-        dst_len = RV32_INIT_PRIMES_LEN;
-    } else {
-        src = rv32_init_decrypt_lz;
-        src_len = sizeof(rv32_init_decrypt_lz);
-        dst_len = RV32_INIT_DECRYPT_LEN;
-    }
-
-    if (vpu8_lz_decode(src, src_len, init_buf, dst_len) != dst_len) {
-        panic("rv32 init lz decode failed for prog %u\n", prog);
-    }
-    return dst_len;
+    return build_restore_stream(program_init_ckpt(prog));
 }
 
 static void start_program(uint32_t prog) {
@@ -858,6 +981,7 @@ static void start_program(uint32_t prog) {
     last_rel_frame = 0u;
     last_sub_frame = 0u;
     has_prev_state = 0;
+    preserve_cipher_words = 0;
     prev_pc_w = 0xFFu;
     prev_ir = 0xFFFFFFFFu;
     prev_halted = 0xFFu;
@@ -866,11 +990,85 @@ static void start_program(uint32_t prog) {
     fps_last_us = timer_get_usec();
     fps_last_frame = frames_fed;
 
-    uint32_t init_len = decode_program_init(prog);
+    const uint8_t *ckpt = program_init_ckpt(prog);
+    memcpy(last_ckpt_bytes, ckpt, RV32_CKPT_BYTES);
+    last_ckpt_tick = 0u;
+    has_ckpt = 1;
+
+    uint32_t init_len = build_restore_stream(ckpt);
     int rc = h264_engine_feed(&eng, init_buf, init_len, MMAL_BUFFER_HEADER_FLAG_FRAME_END);
     if (rc < 0) panic("init feed failed: %d\n", rc);
     frames_fed += 1u;
     printk("RV32: started program %u (base_frame=%u)\n", prog, prog_frame_base);
+}
+
+static void restore_checkpoint(const uint8_t ckpt_bytes[RV32_CKPT_BYTES]) {
+    prog_frame_base = frames_fed;
+    ticks_done = 0u;
+    last_rel_frame = 0u;
+    last_sub_frame = 0u;
+    has_prev_state = 0;
+    preserve_cipher_words = 1;
+    prev_pc_w = 0xFFu;
+    prev_ir = 0xFFFFFFFFu;
+    prev_halted = 0xFFu;
+    force_present = 1;
+    paused = 0;
+    fps_last_us = timer_get_usec();
+    fps_last_frame = frames_fed;
+
+    memcpy(last_ckpt_bytes, ckpt_bytes, RV32_CKPT_BYTES);
+    last_ckpt_tick = 0u;
+    has_ckpt = 1;
+
+    uint32_t init_len = build_restore_stream(ckpt_bytes);
+    int rc = h264_engine_feed(&eng, init_buf, init_len, MMAL_BUFFER_HEADER_FLAG_FRAME_END);
+    if (rc < 0) panic("restore feed failed: %d\n", rc);
+    frames_fed += 1u;
+    printk("RV32_RESTORE_OK\n");
+}
+
+static void handle_uart_restore(void) {
+    /* Wait briefly to see if sender is streaming L<hex> immediately; otherwise signal ready. */
+    uint32_t t_wait = timer_get_usec();
+    while (!uart_has_data() && (uint32_t)(timer_get_usec() - t_wait) < 200u) {
+    }
+    if (!uart_has_data()) {
+        printk("RV32_RESTORE_READY\n");
+    }
+
+    uint8_t rx_bytes[RV32_CKPT_BYTES];
+    for (uint32_t i = 0u; i < RV32_CKPT_BYTES; i++) {
+        int hi = uart_read_hex_nibble(5000000u);
+        if (hi < 0) {
+            printk("RV32_RESTORE_ERR: %s at byte %u\n", (hi == -2) ? "timeout" : "bad_hex", i);
+            return;
+        }
+        int lo = uart_read_hex_nibble(5000000u);
+        if (lo < 0) {
+            printk("RV32_RESTORE_ERR: %s at byte %u\n", (lo == -2) ? "timeout" : "bad_hex", i);
+            return;
+        }
+        rx_bytes[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    uint32_t exp_crc = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        int nib = uart_read_hex_nibble(5000000u);
+        if (nib < 0) {
+            printk("RV32_RESTORE_ERR: %s in crc\n", (nib == -2) ? "timeout" : "bad_hex");
+            return;
+        }
+        exp_crc = (exp_crc << 4) | (uint32_t)nib;
+    }
+
+    uint32_t got_crc = rv32_crc32(rx_bytes, RV32_CKPT_BYTES);
+    if (got_crc != exp_crc) {
+        printk("RV32_RESTORE_ERR: crc_mismatch got=0x%x exp=0x%x\n", got_crc, exp_crc);
+        return;
+    }
+
+    restore_checkpoint(rx_bytes);
 }
 
 void notmain(void) {
@@ -888,10 +1086,15 @@ void notmain(void) {
         printk("RV32_HDMI: 640x480 double-buffered dashboard active (pitch=%u)\n", fb.pitch_bytes);
     }
 
-    init_buf    = kmalloc_notzero(RV32_MAX_INIT_LEN);
-    loop_buf    = kmalloc_notzero(RV32_LOOP_LEN);
-    last_y_copy = kmalloc_notzero(RV32_WIDTH * RV32_HEIGHT);
+    init_buf     = kmalloc_notzero(RV32_MAX_INIT_LEN);
+    idr_rbsp_buf = kmalloc_notzero(RV32_IDR_RBSP_LEN);
+    loop_buf     = kmalloc_notzero(RV32_LOOP_LEN);
+    last_y_copy  = kmalloc_notzero(RV32_WIDTH * RV32_HEIGHT);
 
+    if (vpu8_lz_decode(rv32_idr_rbsp_lz, sizeof(rv32_idr_rbsp_lz),
+                       idr_rbsp_buf, RV32_IDR_RBSP_LEN) != RV32_IDR_RBSP_LEN) {
+        panic("rv32 idr rbsp lz decode failed\n");
+    }
     if (vpu8_lz_decode(rv32_loop_lz, sizeof(rv32_loop_lz),
                        loop_buf, RV32_LOOP_LEN) != RV32_LOOP_LEN) {
         panic("rv32 loop lz decode failed\n");
@@ -918,7 +1121,7 @@ void notmain(void) {
         clean_reboot();
     }
 
-    printk("RV32_KEYS: [1]DECRYPT [2]FIB [3]PRIMES [X]XRAY [SPC]PAUSE [S]STEP [R]RST\n");
+    printk("RV32_KEYS: [1]DECRYPT [2]FIB [3]PRIMES [X]XRAY [SPC]PAUSE [S]STEP [R]RST [C]CKPT [L]LOAD\n");
     start_program(PROG_DECRYPT);
 
     int step_once = 0;
@@ -937,6 +1140,11 @@ void notmain(void) {
                 step_once = 0;
             } else if (k == 'r' || k == 'R') {
                 start_program(active_prog);
+                step_once = 0;
+            } else if (k == 'c' || k == 'C') {
+                emit_checkpoint();
+            } else if (k == 'l' || k == 'L') {
+                handle_uart_restore();
                 step_once = 0;
             } else if (k == 'x' || k == 'X') {
                 xray_mode = !xray_mode;
