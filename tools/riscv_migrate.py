@@ -99,7 +99,12 @@ def _check_serial_busy(dev: str) -> None:
         )
 
 
-def _open_serial(dev: str, baud: int = 115200) -> int:
+def _open_serial(dev: str | None, baud: int = 115200) -> int:
+    if not dev:
+        raise RuntimeError(
+            "No USB serial device found (/dev/cu.usbserial* or /dev/ttyUSB*). "
+            "Plug in the Raspberry Pi Zero UART adapter or pass --tty <device>."
+        )
     if baud not in BAUD_MAP:
         raise ValueError(f"Unsupported baud rate: {baud}")
     _check_serial_busy(dev)
