@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate LZSS-compressed C stream headers for all 9 standalone HDMI silicon demos."""
+"""Generate LZSS-compressed C stream headers for all 10 standalone HDMI silicon demos."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from vpu8.ai_doom import compile_ai_doom_to_h264
 from vpu8.cpu import (
     build_vpu8_netlist,
     compile_vpu8_cluster,
@@ -992,15 +993,144 @@ def generate_doom_header(
     )
 
 
+def generate_ai_doom_header(
+    out_path: str,
+    num_cols: int = DEFAULT_NUM_COLS,
+    width: int = 480,
+    height: int = 320,
+) -> None:
+    prog = compile_ai_doom_to_h264(num_cols=num_cols, width=width, height=height)
+    vp = prog.program
+
+    assert num_cols == 24, f"Expected AI-DOOM num_cols=24, got {num_cols}"
+    assert prog.loop_frames == 32, f"Expected AI-DOOM loop_frames=32, got {prog.loop_frames}"
+    assert prog.num_in_mbs == 0, f"Expected AI-DOOM num_in_mbs=0 (100% static loop), got {prog.num_in_mbs}"
+
+    # Verify registered outputs share state_coords (zero duplicate output cells)
+    for sig in (
+        "out_dist",
+        "out_mat",
+        "out_shade",
+        "out_px",
+        "out_py",
+        "out_ang",
+        "fire_anim",
+        "ai_h",
+        "ai_act",
+        "ai_mem",
+        "step",
+    ):
+        expected = [vp.state_coords[s] for s in vp.netlist.state_signals[sig]]
+        assert vp.output_coords[sig] == expected, f"Output {sig} coords mismatch state_coords"
+
+    def state_xy(sig: str) -> list[tuple[int, int]]:
+        return [vp.state_coords[s] for s in vp.netlist.state_signals[sig]]
+
+    px_coords = state_xy("px")
+    py_coords = state_xy("py")
+    ang_coords = state_xy("ang")
+    step_coords = state_xy("step")
+    fire_coords = state_xy("fire_anim")
+    out_px_coords = vp.output_coords["out_px"]
+    out_py_coords = vp.output_coords["out_py"]
+    out_ang_coords = vp.output_coords["out_ang"]
+    out_dist_coords = vp.output_coords["out_dist"]
+    out_mat_coords = vp.output_coords["out_mat"]
+    out_shade_coords = vp.output_coords["out_shade"]
+    rx_coords = state_xy("rx")
+    ry_coords = state_xy("ry")
+    h_coords = vp.output_coords["ai_h"]
+    act_coords = vp.output_coords["ai_act"]
+    mem_coords = vp.output_coords["ai_mem"]
+
+    assert len(px_coords) == 7 and len(py_coords) == 7 and len(ang_coords) == 6
+    assert len(step_coords) == 4 and len(fire_coords) == 2
+    assert len(out_px_coords) == 7 and len(out_py_coords) == 7 and len(out_ang_coords) == 6
+    assert len(out_dist_coords) == num_cols * 4
+    assert len(out_mat_coords) == num_cols * 2
+    assert len(out_shade_coords) == num_cols
+    assert len(rx_coords) == num_cols * 7 and len(ry_coords) == num_cols * 7
+    assert len(h_coords) == 8 and len(act_coords) == 4 and len(mem_coords) == 1
+
+    # State rows cover strictly the 762 FFs so combinational NN/DOOM gates + bottom v3d corridor render green
+    state_rows_px = (max(gy for _, gy in vp.state_coords.values()) + 1) * 8
+
+    init_bytes = prog.sps_pps_bytes + prog.boot_frame()
+    loop_bytes = prog.loop_bytes
+
+    init_lz = _lz_encode(init_bytes)
+    loop_lz = _lz_encode(loop_bytes)
+
+    map_rows = "\n".join(
+        "    { " + ", ".join(str(v) for v in row) + " },"
+        for row in DUNGEON_MAP
+    )
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define AIDOOM_WIDTH {width}u\n"
+        f"#define AIDOOM_HEIGHT {height}u\n"
+        f"#define AIDOOM_NUM_COLS {num_cols}u\n"
+        "#define AIDOOM_RAY_STEPS 16u\n"
+        f"#define AIDOOM_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define AIDOOM_INIT_LEN {len(init_bytes)}u\n"
+        f"#define AIDOOM_LOOP_LEN {len(loop_bytes)}u\n"
+        f"#define AIDOOM_STATE_ROWS_PX {state_rows_px}u\n\n"
+        "/* 8x8 dungeon map: 0=corridor, 1=crimson brick, 2=cyan pillar, 3=emerald exit portal */\n"
+        "static const uint8_t ai_doom_map[8][8] = {\n"
+        + map_rows
+        + "\n};\n\n"
+        + _fmt_cell_coords("ai_doom_px_xy", px_coords)
+        + _fmt_cell_coords("ai_doom_py_xy", py_coords)
+        + _fmt_cell_coords("ai_doom_ang_xy", ang_coords)
+        + _fmt_cell_coords("ai_doom_step_xy", step_coords)
+        + _fmt_cell_coords("ai_doom_fire_xy", fire_coords)
+        + _fmt_cell_coords("ai_doom_out_px_xy", out_px_coords)
+        + _fmt_cell_coords("ai_doom_out_py_xy", out_py_coords)
+        + _fmt_cell_coords("ai_doom_out_ang_xy", out_ang_coords)
+        + "\n"
+        + _fmt_col_cell_coords("ai_doom_out_dist_xy", out_dist_coords, num_cols, 4)
+        + "\n"
+        + _fmt_col_cell_coords("ai_doom_out_mat_xy", out_mat_coords, num_cols, 2)
+        + "\n"
+        + _fmt_cell_coords("ai_doom_out_shade_xy", out_shade_coords)
+        + "\n"
+        + _fmt_col_cell_coords("ai_doom_rx_xy", rx_coords, num_cols, 7)
+        + "\n"
+        + _fmt_col_cell_coords("ai_doom_ry_xy", ry_coords, num_cols, 7)
+        + "\n"
+        + "/* Live on-silicon Neural Network brain flip-flops (17->8->4 + recurrent mem) */\n"
+        + _fmt_cell_coords("ai_doom_h_xy", h_coords)
+        + _fmt_cell_coords("ai_doom_act_xy", act_coords)
+        + _fmt_cell_coords("ai_doom_mem_xy", mem_coords)
+        + "\n"
+        + _c_array("ai_doom_init_lz", init_lz)
+        + "\n"
+        + _c_array("ai_doom_loop_lz", loop_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {num_cols} cols, {prog.loop_frames}f/tick, "
+        f"{prog.netlist.num_state_bits} state bits, {prog.netlist.num_gates} gates, "
+        f"0 I_PCM MBs / 100% static loop):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_lz) + len(loop_lz)}B"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate LZSS-compressed C stream headers for all HDMI demos.")
     ap.add_argument("--vpu8-width", type=int, default=320)
     ap.add_argument("--vpu8-height", type=int, default=240)
     ap.add_argument(
         "--only",
-        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv", "doom"],
+        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv", "doom", "ai-doom"],
         default=None,
-        help="Generate only the specified demo header (default: all 9).",
+        help="Generate only the specified demo header (default: all 10).",
     )
     args = ap.parse_args()
 
@@ -1044,6 +1174,10 @@ def main() -> None:
     if want("doom"):
         generate_doom_header(
             os.path.join(ROOT, "pi", "firmware", "demo_doom_hdmi", "doom_stream.h"),
+        )
+    if want("ai-doom"):
+        generate_ai_doom_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_ai_doom_hdmi", "ai_doom_stream.h"),
         )
 
 

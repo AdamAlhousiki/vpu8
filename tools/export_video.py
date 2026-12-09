@@ -14,6 +14,14 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from vpu8.ai_doom import (
+    ACTION_NAMES,
+    ai_doom_step_ref,
+    compile_ai_doom_to_h264,
+    compute_v3d_grid,
+    make_ai_doom_initial_state,
+    render_v3d_ascii,
+)
 from vpu8.cpu import (
     build_vpu8_netlist,
     compile_vpu8_cluster,
@@ -28,6 +36,7 @@ from vpu8.doom import (
     doom_step_ref,
     make_initial_state,
     render_ascii_3d,
+    unpack_col_field,
     unpack_doom_frame,
 )
 from vpu8.h264 import encode_pps_nal, encode_sps_nal
@@ -67,6 +76,7 @@ DEFAULT_TICKS: dict[str, int] = {
     "riscv-fib": 3900,
     "riscv-primes": 4000,
     "doom": 96,
+    "ai-doom": 480,
 }
 
 
@@ -233,6 +243,7 @@ def main() -> None:
             "riscv-fib",
             "riscv-primes",
             "doom",
+            "ai-doom",
         ],
         help="Silicon demo to compile and export.",
     )
@@ -735,6 +746,86 @@ def main() -> None:
             )
             if not exact:
                 print(f"  expected={ref}\n  got     ={dec}")
+                raise SystemExit(1)
+
+    elif args.demo == "ai-doom":
+        num_cols = DEFAULT_NUM_COLS
+        prog = compile_ai_doom_to_h264(num_cols=num_cols, width=480, height=320)
+        init_bytes = prog.sps_pps_bytes + prog.boot_frame()
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        ref_state = make_ai_doom_initial_state(num_cols=num_cols)
+        for _ in range(ticks):
+            ref_state = ai_doom_step_ref(ref_state, policy=prog.policy, num_cols=num_cols)
+
+        def verify_fn(y: np.ndarray) -> None:
+            raw = prog.read_raw_state_from_y(y)
+            st = prog.read_state_from_y(y)
+            v3d = prog.read_v3d_from_y(y)
+
+            ref_dist = unpack_col_field(ref_state["out_dist"], num_cols, 4)
+            ref_mat = unpack_col_field(ref_state["out_mat"], num_cols, 2)
+            ref_shade = unpack_col_field(ref_state["out_shade"], num_cols, 1)
+            ref_h = [(ref_state["ai_h"] >> j) & 1 for j in range(8)]
+            ref_act = [(ref_state["ai_act"] >> k) & 1 for k in range(4)]
+            ref_mem = ref_state["ai_mem"] & 1
+            ref_v3d = compute_v3d_grid(ref_dist, ref_mat)
+
+            pose_ok = (
+                raw["px"] == ref_state["px"]
+                and raw["py"] == ref_state["py"]
+                and raw["ang"] == ref_state["ang"]
+                and st.out_px == ref_state["out_px"]
+                and st.out_py == ref_state["out_py"]
+                and st.out_ang == ref_state["out_ang"]
+                and st.step == ref_state["step"]
+                and st.fire_anim == ref_state["fire_anim"]
+            )
+            cols_ok = (
+                st.out_dist == ref_dist
+                and st.out_mat == ref_mat
+                and st.out_shade == ref_shade
+            )
+            nn_ok = (
+                st.ai_h == ref_h
+                and st.ai_act == ref_act
+                and st.ai_mem == ref_mem
+            )
+            v3d_ok = v3d == ref_v3d
+            exact = pose_ok and cols_ok and nn_ok and v3d_ok
+
+            active_h = [f"H{j}" for j, b in enumerate(st.ai_h) if b]
+            active_act = [ACTION_NAMES[k] for k, b in enumerate(st.ai_act) if b]
+            ang_deg = st.out_ang * 360.0 / 64.0
+            print(
+                f"[verify] ai-doom @ tick {ticks} ({ticks // 16} 3D frames, step={st.step}): "
+                f"pos=({st.out_px / 16.0:.2f},{st.out_py / 16.0:.2f}) "
+                f"ang={st.out_ang} ({ang_deg:.1f}deg) fire={st.fire_anim} | "
+                f"H=[{','.join(active_h) or 'none'}] "
+                f"ACT=[{','.join(active_act) or 'IDLE'}] mem={st.ai_mem} | "
+                f"v3d={'PASS' if v3d_ok else 'MISMATCH'} "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            print(
+                render_ascii_3d(
+                    st.out_dist,
+                    st.out_mat,
+                    st.out_shade,
+                    height=14,
+                    fire_anim=st.fire_anim,
+                )
+            )
+            print("Self-rendered 24x8 H.264 pixel viewport (v3d):")
+            print(render_v3d_ascii(v3d))
+            if not exact:
+                print(
+                    f"  checks: pose={pose_ok} cols={cols_ok} nn={nn_ok} v3d={v3d_ok}\n"
+                    f"  expected: pos=({ref_state['out_px']},{ref_state['out_py']}) ang={ref_state['out_ang']} "
+                    f"H={ref_h} ACT={ref_act} mem={ref_mem}\n"
+                    f"  got     : pos=({st.out_px},{st.out_py}) ang={st.out_ang} "
+                    f"H={st.ai_h} ACT={st.ai_act} mem={st.ai_mem}"
+                )
                 raise SystemExit(1)
 
     else:

@@ -16,7 +16,7 @@ Compiles into ONE 100% static looping H.264 bitstream (`0` external inputs, `0` 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import numpy as np
 
