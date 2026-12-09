@@ -3,6 +3,7 @@
 **VPU-8** turns the Raspberry Pi Zero's fixed-function **VideoCore IV H.264 video decoder (`ril.video_decode`)** into a programmable computing fabric with live `640×480` bare-metal HDMI dashboards.
 
 It includes:
+- **Live Cross-Vendor 32-Bit RISC-V CPU Migration (`Pi Zero VideoCore IV ↔ Apple Silicon VideoToolbox ↔ FFmpeg`)** (`vpu8/riscv/migrate.py`, `tools/vt_decode.m`, `tools/riscv_migrate.py`) — freezes a running 32-bit RISC-V CPU mid-instruction into **200 bytes** and live-migrates it across completely different GPU vendors' hardware H.264 silicon (verified **100% pixel-for-pixel** on real Apple Silicon `VideoToolbox` @ `4,622 fps`!)
 - A **32-bit RISC-V (`RV32E`) Processor (`H264-RV32`)** (`vpu8/riscv/`, [examples/verilog/riscv_rv32e.v](examples/verilog/riscv_rv32e.v)) executing standard 32-bit RISC-V machine code (`LUI`, `AUIPC`, `JAL`/`JALR`, all 6 branches, `LW`/`SW`, ALU, shifts, `SLT`/`SLTU`, `EBREAK`) inside a `640×480` H.264 video bitstream
 - A **Verilog → H.264 Silicon Compiler** (`vpu8/verilog/`, plus Yosys JSON import) that synthesizes real `.v` hardware designs into H.264 bitstreams
 - **Playable Pong** compiled straight from Verilog ([examples/verilog/pong.v](examples/verilog/pong.v)) with live controller input injected via `I_PCM` macroblocks
@@ -37,9 +38,9 @@ Connect mini-HDMI to a monitor and flash any standalone binary.
 > python3 tools/pi_play.py                                       # Or attach to an already-running Pi (after Ctrl-C'ing my-install)
 > ```
 
-### 1. 32-Bit RISC-V (`RV32E`) Silicon Debugger (`demo_riscv_hdmi` — `152 KB`)
+### 1. 32-Bit RISC-V (`RV32E`) Silicon Debugger + Live Cross-Vendor Migration (`demo_riscv_hdmi` — `101 KB`)
 ```bash
-my-install pi/firmware/demo_riscv_hdmi/main.bin
+python3 tools/pi_play.py pi/firmware/demo_riscv_hdmi/main.bin
 ```
 A **SERV-inspired resonant bit-serial 32-bit RISC-V (`RV32E`) processor** (`1,595` flip-flops with `1,457` free-rotated via zero-gate motion vectors, `1,722` `NOT`/`NOR` gates, `640×480`, `48` B-frames/tick) executing genuine 32-bit RISC-V machine code:
 - **Live `640×480` Debugger HUD:** Real-time **built-in 32-bit RISC-V disassembler** (`PC`, `IR`, mnemonic like `ADD x5, x1, x2` or `BNE x3, x0, -24`), all **16 × 32-bit registers (`x0..x15`)** with amber write highlights, an **un-rotated 32-word RAM dump**, live output banner, and the raw `640×480` H.264 silicon frame.
@@ -47,7 +48,20 @@ A **SERV-inspired resonant bit-serial 32-bit RISC-V (`RV32E`) processor** (`1,59
   - **`[1]` 32-Bit Stream-Cipher Decrypt** *(default)* — Decrypts `"RISC-V RV32E IN H.264!! "` 4 bytes at a time via `LW`/`XOR`/`SRLI`/`ADD`/`SW`.
   - **`[2]` 32-Bit Fibonacci** — Computes 16 full 32-bit terms `[1, 1, 2, 3, ..., 610, 987]`.
   - **`[3]` 32-Bit Primes** — Trial-division prime generator finding `[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]`.
-- **UART Controls:** `[1]`/`[2]`/`[3]` switch RISC-V program, `[X]` Gate X-Ray Mode, `[SPACE]` pause, `[S]` step, `[R]` reset.
+- **UART Controls:** `[1]`/`[2]`/`[3]` switch RISC-V program, `[X]` Gate X-Ray Mode, `[C]` Checkpoint live 200-byte CPU state over UART, `[L]` Live-restore migrated CPU state from Apple Silicon, `[SPACE]` pause, `[S]` step, `[R]` reset.
+
+#### Live Cross-Vendor RISC-V CPU Migration (`Pi Zero VideoCore IV ↔ Apple Silicon VideoToolbox`)
+Because the entire running 32-bit RISC-V CPU state is `1,595` flip-flops (**200 bytes**), you can freeze a running CPU mid-instruction and teleport it live between Broadcom VideoCore IV, Apple Silicon hardware `VideoToolbox` (`tools/vt_decode`), and FFmpeg:
+```bash
+# Live-migrate 32-bit RISC-V Fibonacci mid-execution from FFmpeg -> Apple Silicon Hardware VideoToolbox:
+python3 tools/riscv_migrate.py --mode apple-vs-ffmpeg --program fib --split-tick 1800 --total-ticks 3900 --frame-hashes
+
+# Freeze running RISC-V CPU on Raspberry Pi Zero -> resume & finish on Apple Silicon VideoToolbox:
+python3 tools/riscv_migrate.py --mode pi-to-apple --ticks 2500
+
+# Full round-trip teleportation: Pi Zero VideoCore IV -> Apple Silicon (+1000 ticks) -> back to Pi Zero HDMI!
+python3 tools/riscv_migrate.py --mode roundtrip --apple-ticks 1000
+```
 
 ### 2. Playable Pong in H.264 Silicon (`demo_pong_hdmi` — `54 KB`)
 ```bash
