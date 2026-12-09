@@ -3,6 +3,7 @@
 **VPU-8** turns the Raspberry Pi Zero's fixed-function **VideoCore IV H.264 video decoder (`ril.video_decode`)** into a programmable computing fabric with live `640×480` bare-metal HDMI dashboards.
 
 It includes:
+- **H.264 AI Plays DOOM** (`vpu8/ai_doom/`, `demo_ai_doom_hdmi`): A **24-column 3D DOOM raycaster**, a **trained 2-layer recurrent Neural Network AI agent (`17 → 8 → 4`)**, and a **self-rendered 24×8 3D corridor display** fused into **ONE 100% static looping `480×320` H.264 video bitstream** (`0` external inputs, `8,665` gates!)
 - **H.264 DOOM — A Playable 24-Column Parallel 3D Raycaster** (`vpu8/doom/`, [examples/verilog/doom_raycaster.v](examples/verilog/doom_raycaster.v)) with fish-eye-free perspective rays, 3 wall materials, N/S vs. E/W 3D shading, wall-sliding collision, plasma blaster muzzle flash, and live `I_PCM` `W/A/S/D` controls
 - A **32-bit RISC-V (`RV32E`) Processor (`H264-RV32`)** (`vpu8/riscv/`, [examples/verilog/riscv_rv32e.v](examples/verilog/riscv_rv32e.v)) executing standard 32-bit RISC-V machine code (`LUI`, `AUIPC`, `JAL`/`JALR`, all 6 branches, `LW`/`SW`, ALU, shifts, `SLT`/`SLTU`, `EBREAK`) inside a `640×480` H.264 video bitstream
 - A **Verilog → H.264 Silicon Compiler** (`vpu8/verilog/`, plus Yosys JSON import) that synthesizes real `.v` hardware designs into H.264 bitstreams
@@ -39,7 +40,15 @@ Connect mini-HDMI to a monitor and flash any standalone binary.
 > python3 tools/pi_play.py                                       # Or attach to an already-running Pi (after Ctrl-C'ing my-install)
 > ```
 
-### 1. Playable 3D Raycaster — "H.264 DOOM" (`demo_doom_hdmi` — `148 KB`)
+### 1. AI Neural Network Playing 3D DOOM — 100% Static Video Loop (`demo_ai_doom_hdmi`)
+```bash
+python3 tools/pi_play.py pi/firmware/demo_ai_doom_hdmi/main.bin
+```
+Fuses the **24-column 3D DOOM raycaster**, a **trained 2-layer recurrent ternary Neural Network (`17 → 8 → 4`, `98.7%` policy accuracy, explores 25/26 dungeon tiles with 0 wall clips)**, and a **self-rendered 24×8 3D corridor viewport** inside **ONE 100% static looping `480×320` H.264 bitstream (`0` external inputs, `0` ARM AI!)**:
+- Displays the full textured 3D viewport, live **On-Silicon Neural Network Brain** (`H0..H7` hidden neurons + `MEM` recurrent neuron + `[FWD]/[LEFT]/[RIGHT]/[FIRE]` action pills read directly from H.264 pixels), 2D ray minimap, and raw H.264 frame (showing the glowing self-rendered 24×8 corridor at the bottom!).
+- **UART Controls:** `[SPACE]` pause, `[S]` step 1 3D frame, `[X]` Ray-March X-Ray, `[R]` reset.
+
+### 2. Playable 3D Raycaster — "H.264 DOOM" (`demo_doom_hdmi` — `148 KB`)
 ```bash
 python3 tools/pi_play.py pi/firmware/demo_doom_hdmi/main.bin
 ```
@@ -143,6 +152,9 @@ See [examples/verilog/counter_7seg.v](examples/verilog/counter_7seg.v), [example
 Every demo exports as a 100% standard `.h264` or `.mp4` video file—play it on your Mac/PC with zero Raspberry Pi or C code running to prove the computation lives inside standard H.264 decoding:
 
 ```bash
+# AI Neural Network playing 3D DOOM + self-rendered 3D corridor inside ONE static .mp4!
+python3 tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --verify
+
 # Playable 3D Raycaster ("H.264 DOOM" — 3D dungeon walkthrough + plasma fire!)
 python3 tools/export_video.py --demo doom --ticks 96 --out doom.h264 --mp4 doom.mp4 --verify
 
