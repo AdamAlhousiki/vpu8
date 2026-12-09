@@ -102,13 +102,22 @@ class VPU8Program:
         return mem, regs
 
 
-def compile_vpu8_program(
+def _schedule_vpu8_cells(
     netlist: VPU8Netlist,
-    width: int = 320,
-    height: int = 240,
+    width: int,
+    height: int,
     loop_frames: int | None = None,
-) -> VPU8Program:
-    """Schedule `netlist` into a static looping H.264 stream (multiple of 16 frames, max_num_ref=2)."""
+) -> tuple[
+    dict[int, tuple[int, int]],
+    list[dict[tuple[int, int], tuple[int, int, tuple[int, int], int, tuple[int, int]]]],
+    int,
+    int,
+    int,
+]:
+    """Schedule a single VPU-8 netlist onto 8x8 cells within a (width x height) tile.
+
+    Returns (state_coords, frame_cells, K, w8, h8).
+    """
     if width % 16 != 0 or (height % 16 != 0 and (width, height) != (1920, 1080)):
         raise ValueError("Width/height must be multiples of 16 (or 1920x1080)")
 
@@ -167,34 +176,14 @@ def compile_vpu8_program(
     def is_persistent_state(nid: int) -> bool:
         return netlist.nodes[nid].op == "STATE_INIT" or nid in state_neg_to_s
 
-    # Build per-frame combinational nodes and auto-insert 1-frame NOT buffers when a wire spans > 2 frames
-    # Represent live non-state value as (orig_nid, parity) where parity=0 means value, parity=1 means ~value.
-    needed_at: dict[tuple[int, int], int] = {}  # (orig_nid, parity) -> max consumer frame
-    # Next state nodes must be available inverted (parity=1) at frame K-1 (so frame K outputs parity=0 via NOT!)
-    # Exception: tape_rotate_override states are handled automatically in-place on state slots!
     non_rot_states = [s for s in range(num_state) if s not in netlist.tape_rotate_override]
-    for s in non_rot_states:
-        ns = netlist.next_state_nodes[s]
-        if not is_persistent_state(ns):
-            needed_at[(ns, 1)] = max(needed_at.get((ns, 1), 0), K)
-            # Also ensure ns itself (parity=0) is produced and converted to parity=1 by K-1
-            needed_at[(ns, 0)] = max(needed_at.get((ns, 0), 0), K - 1)
 
-    # Walk backwards from max level to propagate max consumer frame
-    # First group non-state gates by their ASAP frame
+    # Group non-state gates by their ASAP frame
     gates_at_frame: dict[int, list[int]] = {f: [] for f in range(1, K)}
     for nid, op in enumerate(netlist.nodes):
         if is_persistent_state(nid):
             continue
         gates_at_frame[level[nid]].append(nid)
-
-    for f in range(K - 1, 0, -1):
-        for nid in gates_at_frame[f]:
-            op = netlist.nodes[nid]
-            # Wait: check if nid itself is needed (either by a gate or as next_state)
-            for inp in (op.a, op.b):
-                if inp >= 0 and not is_persistent_state(inp):
-                    needed_at[(inp, 0)] = max(needed_at.get((inp, 0), 0), f)
 
     # Collect max consumer frame for each non-state wire
     max_use: dict[int, int] = {}
@@ -299,6 +288,20 @@ def compile_vpu8_program(
             ns = netlist.next_state_nodes[s_idx]
             a0, xy0 = resolve_wire(K, ns, 1)
             frame_cells[K][dst_xy] = (PRED_L0, a0, xy0, a0, xy0)
+
+    return state_coords, frame_cells, K, w8, h8
+
+
+def compile_vpu8_program(
+    netlist: VPU8Netlist,
+    width: int = 320,
+    height: int = 240,
+    loop_frames: int | None = None,
+) -> VPU8Program:
+    """Schedule `netlist` into a static looping H.264 stream (multiple of 16 frames, max_num_ref=2)."""
+    state_coords, frame_cells, K, _, _ = _schedule_vpu8_cells(
+        netlist, width=width, height=height, loop_frames=loop_frames
+    )
 
     # 4. Encode frames 1 .. K into H.264 B_8x8 slices!
     sps = SPSConfig(width=width, height=height, max_num_ref_frames=2, level_idc=41)

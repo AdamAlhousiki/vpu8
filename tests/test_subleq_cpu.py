@@ -10,6 +10,7 @@ from vpu8.cpu import (
     build_vpu8_netlist,
     compile_vpu8_program,
     make_counter_program,
+    make_decrypt_program,
     make_fibonacci_program,
     make_mini_fib_program,
     run_subleq,
@@ -88,3 +89,40 @@ def test_vpu8_mini_fibonacci_full_h264_execution() -> None:
     mem_out, regs = prog.read_state_from_y(last_y.copy())
     assert mem_out[out_addr : out_addr + 4] == [1, 1, 2, 3]
     assert regs["PC"] == 42
+
+
+def test_vpu8_decrypt_program_full_h264_execution() -> None:
+    """Verify rolling-key SUBLEQ live decryption in ISA sim, RefH264Decoder, and full PyAV H.264 execution."""
+    # Check 24-char string fits cleanly in 64 bytes
+    img24, buf24, len24 = make_decrypt_program(64, "DECODED BY H264 SILICON!")
+    assert bytes(img24[buf24 : buf24 + len24]) != b"DECODED BY H264 SILICON!"
+    ref24, pc24, _ = run_subleq(img24, max_steps=1000)
+    assert bytes(ref24[buf24 : buf24 + len24]).decode("latin-1") == "DECODED BY H264 SILICON!"
+    assert pc24 == 15
+
+    # Full H.264 execution of default 16-char message at 320x240
+    nl = build_vpu8_netlist(64)
+    prog = compile_vpu8_program(nl, width=320, height=240)
+    img, buf_addr, msg_len = make_decrypt_program(64, "DECODED BY H264!")
+    assert bytes(img[buf_addr : buf_addr + msg_len]) != b"DECODED BY H264!"
+
+    # Verify first tick bit-exact between RefH264Decoder and PyAV
+    ref_frames = RefH264Decoder().decode_stream(prog.full_stream(img, ticks=1))
+    av_tick1 = decode_pyav(prog.full_stream(img, ticks=1))
+    assert np.array_equal(ref_frames[-1], av_tick1[-1])
+
+    # Run full decryption to halt (5976 ticks) via streaming PyAV decode
+    ticks = 5976
+    last_y = None
+    count_frames = 0
+    with av.open(io.BytesIO(prog.full_stream(img, ticks=ticks)), format="h264") as container:
+        for frame in container.decode(video=0):
+            count_frames += 1
+            planes = frame.to_ndarray(format="yuv420p")
+            last_y = planes[: frame.height, : frame.width]
+    assert count_frames == 1 + ticks * prog.loop_frames
+    assert last_y is not None
+
+    mem_out, regs = prog.read_state_from_y(last_y.copy())
+    assert bytes(mem_out[buf_addr : buf_addr + msg_len]).decode("latin-1") == "DECODED BY H264!"
+    assert regs["PC"] == 15 and regs["S"] == 1

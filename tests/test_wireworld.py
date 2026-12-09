@@ -14,10 +14,12 @@ from vpu8.wireworld import (
     WW_TAIL,
     add_clock_loop,
     add_diode,
+    add_xor_gate,
     blank_grid,
     build_wireworld_program,
     demo_circuit,
     draw_wire_h,
+    make_showcase_circuit,
     wireworld_step_ref,
 )
 
@@ -74,3 +76,63 @@ def test_wireworld_exhaustive_neighbor_counts() -> None:
         got = int(av_frames[-1][4 * 4, 4 * 4])
         expected = WW_HEAD if count in (1, 2) else WW_COPPER
         assert got == expected, f"count={count}: got {got} expected {expected}"
+
+
+def test_wireworld_showcase_xor_and_diodes() -> None:
+    """Verify leak-free Wireworld XOR gate (1^0=1, 0^1=1, 1^1=0) and 3-lane showcase circuit."""
+    # Direct isolated truth-table check of add_xor_gate
+    for mode in ("top", "bot", "both"):
+        g = blank_grid(30, 16)
+        draw_wire_h(g, 1, 5, 5)
+        draw_wire_h(g, 1, 5, 11)
+        add_xor_gate(g, 6, 8)
+        draw_wire_h(g, 13, 27, 8)
+        if mode in ("top", "both"):
+            g[5, 2], g[5, 3] = WW_TAIL, WW_HEAD
+        if mode in ("bot", "both"):
+            g[11, 2], g[11, 3] = WW_TAIL, WW_HEAD
+        out_fired = False
+        leaked = False
+        for _ in range(35):
+            g = wireworld_step_ref(g)
+            if np.any(g[8, 15:27] == WW_HEAD):
+                out_fired = True
+            if mode == "top" and np.any(g[11, 1:5] == WW_HEAD):
+                leaked = True
+            if mode == "bot" and np.any(g[5, 1:5] == WW_HEAD):
+                leaked = True
+        assert not leaked, f"XOR back-leak on mode={mode}"
+        assert out_fired == (mode != "both"), f"XOR wrong output on mode={mode}"
+
+    # Verify full 3-lane showcase circuit over 60 ticks in PyAV
+    grid0 = make_showcase_circuit(64, 32)
+    prog = build_wireworld_program(grid_w=64, grid_h=32, cell_size=4)
+    ticks = 60
+    av_frames = decode_pyav(prog.full_stream(grid0, ticks=ticks))
+    assert len(av_frames) == 1 + ticks * prog.loop_frames
+
+    cur = grid0.copy()
+    in_a, in_b, out_xor, top_out, mid_out = [], [], [], [], []
+    for t in range(ticks + 1):
+        expected_y = np.repeat(np.repeat(cur, 4, axis=0), 4, axis=1)
+        assert np.array_equal(av_frames[t * prog.loop_frames], expected_y), f"Showcase mismatch at tick {t}"
+        if t > 0:
+            if cur[19, 21] == WW_HEAD:
+                in_a.append(t)
+            if cur[25, 21] == WW_HEAD:
+                in_b.append(t)
+            if cur[22, 31] == WW_HEAD:
+                out_xor.append(t)
+            if cur[4, 31] == WW_HEAD:
+                top_out.append(t)
+            if cur[11, 31] == WW_HEAD:
+                mid_out.append(t)
+        cur = wireworld_step_ref(cur)
+
+    assert len(top_out) >= 3
+    assert mid_out == []
+    # Simultaneous arrival at t=17 cancels (no output at 27); single pulses at 29, 35, 41 pass (39, 45, 51)
+    assert 17 in in_a and 17 in in_b and 27 not in out_xor
+    assert 29 in in_a and 29 not in in_b and 39 in out_xor
+    assert 35 in in_b and 35 not in in_a and 45 in out_xor
+    assert 41 in in_a and 41 not in in_b and 51 in out_xor

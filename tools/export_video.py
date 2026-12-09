@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Export standalone playable Annex-B .h264 (and lossless .mp4) proof videos for VPU-8 demos."""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from vpu8.cpu import (
+    build_vpu8_netlist,
+    compile_vpu8_cluster,
+    compile_vpu8_program,
+    make_counter_program,
+    make_decrypt_program,
+    make_mini_fib_program,
+)
+from vpu8.h264 import encode_pps_nal, encode_sps_nal
+from vpu8.life import LIFE_ALIVE, build_life_program, life_step_ref, make_hdmi_life_world
+from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
+from vpu8.verilog import compile_verilog_to_h264, make_7seg_visual_layout
+from vpu8.wireworld import (
+    WW_COPPER,
+    WW_HEAD,
+    WW_TAIL,
+    build_wireworld_program,
+    make_showcase_circuit,
+    wireworld_step_ref,
+)
+
+DEFAULT_TICKS: dict[str, int] = {
+    "vpu8-decrypt": 600,
+    "vpu8-fib": 600,
+    "vpu8-cluster": 600,
+    "life": 60,
+    "wireworld": 60,
+    "pong": 120,
+    "nn": 1,
+    "verilog-7seg": 20,
+    "verilog-simon": 16,
+}
+
+
+def _find_ffmpeg() -> str:
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("ffmpeg not found on PATH or standard locations; required for --mp4 / --verify")
+
+
+def _write_h264_stream(out_path: str, init_bytes: bytes, loop_bytes: bytes, ticks: int) -> int:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    total = 0
+    with open(out_path, "wb") as f:
+        f.write(init_bytes)
+        total += len(init_bytes)
+        # Write loop in modest batches to stay fast with minimal memory usage
+        batch_n = max(1, min(ticks, (1024 * 1024) // max(1, len(loop_bytes))))
+        batch = loop_bytes * batch_n
+        rem = ticks
+        while rem >= batch_n:
+            f.write(batch)
+            total += len(batch)
+            rem -= batch_n
+        if rem > 0:
+            tail = loop_bytes * rem
+            f.write(tail)
+            total += len(tail)
+    return total
+
+
+def _wrap_mp4(h264_path: str, mp4_path: str, fps: float) -> int:
+    ffmpeg = _find_ffmpeg()
+    parent = os.path.dirname(os.path.abspath(mp4_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "+genpts",
+        "-r",
+        f"{fps:g}",
+        "-f",
+        "h264",
+        "-i",
+        h264_path,
+        "-c:v",
+        "copy",
+        "-movflags",
+        "+faststart",
+        mp4_path,
+    ]
+    subprocess.run(cmd, check=True)
+    return os.path.getsize(mp4_path)
+
+
+def _write_raw_stream(out_path: str, data: bytes) -> int:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return len(data)
+
+
+def _decode_frames_y(h264_path: str, width: int, height: int, frame_indices: list[int]) -> list[np.ndarray]:
+    ffmpeg = _find_ffmpeg()
+    expr = "+".join(f"eq(n\\,{idx})" for idx in frame_indices)
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "h264",
+        "-i",
+        h264_path,
+        "-vf",
+        f"select={expr}",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    frame_bytes = width * height * 3 // 2
+    expected = frame_bytes * len(frame_indices)
+    if len(proc.stdout) != expected:
+        raise RuntimeError(
+            f"ffmpeg returned {len(proc.stdout)} bytes for {len(frame_indices)} frames (expected {expected})"
+        )
+    y_size = width * height
+    frames: list[np.ndarray] = []
+    for i in range(len(frame_indices)):
+        off = i * frame_bytes
+        y = np.frombuffer(proc.stdout[off : off + y_size], dtype=np.uint8).reshape(height, width).copy()
+        frames.append(y)
+    return frames
+
+
+def _decode_final_y(h264_path: str, width: int, height: int, final_frame_idx: int) -> np.ndarray:
+    return _decode_frames_y(h264_path, width, height, [final_frame_idx])[0]
+
+
+def _fmt_ascii(data: list[int]) -> str:
+    return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+
+def _fmt_size(nbytes: int) -> str:
+    if nbytes >= 1024 * 1024:
+        return f"{nbytes / (1024 * 1024):.2f} MiB ({nbytes:,} B)"
+    if nbytes >= 1024:
+        return f"{nbytes / 1024:.1f} KiB ({nbytes:,} B)"
+    return f"{nbytes} B"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Export standalone playable Annex-B .h264 (and optional lossless .mp4) proof videos."
+    )
+    ap.add_argument(
+        "--demo",
+        required=True,
+        choices=[
+            "vpu8-decrypt",
+            "vpu8-fib",
+            "vpu8-cluster",
+            "life",
+            "wireworld",
+            "pong",
+            "nn",
+            "verilog-7seg",
+            "verilog-simon",
+        ],
+        help="Silicon demo to compile and export.",
+    )
+    ap.add_argument(
+        "--ticks",
+        type=int,
+        default=None,
+        help="Number of computation ticks to append (defaults vary per demo).",
+    )
+    ap.add_argument(
+        "--message",
+        default="DECODED BY H264!",
+        help="Plaintext message for --demo vpu8-decrypt (default: 'DECODED BY H264!').",
+    )
+    ap.add_argument(
+        "--digit",
+        default="all",
+        help="Digit for --demo nn: 'all' (0..9 concatenated) or a single digit 0..9 (default: 'all').",
+    )
+    ap.add_argument(
+        "--out",
+        default=None,
+        help="Output Annex-B .h264 path (default: <demo>.h264).",
+    )
+    ap.add_argument(
+        "--mp4",
+        default=None,
+        help="Optional output .mp4 path wrapped losslessly with ffmpeg (-c:v copy).",
+    )
+    ap.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Frame rate metadata for --mp4 wrapper (default: 30).",
+    )
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="Decode the final frame with ffmpeg and print verified CPU / cellular-automaton state.",
+    )
+    args = ap.parse_args()
+
+    ticks = DEFAULT_TICKS[args.demo] if args.ticks is None else args.ticks
+    if ticks < 0:
+        ap.error("--ticks must be >= 0")
+    out_path = args.out or f"{args.demo}.h264"
+
+    raw_stream: bytes | None = None
+    custom_verify_fn = None
+    total_frames: int | None = None
+
+    if args.demo == "vpu8-decrypt":
+        mem_size = 64
+        nl = build_vpu8_netlist(mem_size)
+        prog = compile_vpu8_program(nl, width=320, height=240)
+        img, buf_addr, msg_len = make_decrypt_program(
+            mem_size, plaintext=args.message, key_init=73, key_step=29
+        )
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(img)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            mem, regs = prog.read_state_from_y(y)
+            buf = mem[buf_addr : buf_addr + msg_len]
+            text = _fmt_ascii(buf)
+            matched = sum(1 for a, b in zip(buf, args.message.encode("latin-1")) if a == b)
+            print(
+                f"[verify] vpu8-decrypt @ tick {ticks}: "
+                f"PC={regs['PC']} T={regs['T']} S=0x{regs['S']:02x} | "
+                f"buf=\"{text}\" ({matched}/{msg_len} chars decrypted)"
+            )
+
+    elif args.demo == "vpu8-fib":
+        mem_size = 64
+        fib_count = 8
+        nl = build_vpu8_netlist(mem_size)
+        prog = compile_vpu8_program(nl, width=320, height=240)
+        img, fib_addr = make_mini_fib_program(mem_size, count=fib_count)
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(img)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            mem, regs = prog.read_state_from_y(y)
+            fib_vals = mem[fib_addr : fib_addr + fib_count]
+            print(
+                f"[verify] vpu8-fib @ tick {ticks}: "
+                f"PC={regs['PC']} T={regs['T']} S=0x{regs['S']:02x} | "
+                f"fib[0..{fib_count - 1}]={fib_vals}"
+            )
+
+    elif args.demo == "vpu8-cluster":
+        mem_size = 64
+        cluster = compile_vpu8_cluster(
+            mem_size=mem_size, cols=2, rows=2, core_width=320, core_height=240
+        )
+        c0_msg = "CORE0: H264!"
+        c2_msg = "CORE2: SIMD!"
+        img_c0, c0_addr, c0_len = make_decrypt_program(mem_size, plaintext=c0_msg, key_init=73, key_step=29)
+        c1_count = 8
+        img_c1, c1_addr = make_mini_fib_program(mem_size, count=c1_count)
+        img_c2, c2_addr, c2_len = make_decrypt_program(mem_size, plaintext=c2_msg, key_init=41, key_step=17)
+        c3_target = 99
+        img_c3, c3_addr = make_counter_program(mem_size, target=c3_target)
+
+        init_bytes = (
+            encode_sps_nal(cluster.sps)
+            + encode_pps_nal(cluster.pps)
+            + cluster.boot_frame([img_c0, img_c1, img_c2, img_c3])
+        )
+        loop_bytes = cluster.loop_bytes
+        width, height, loop_frames = cluster.width, cluster.height, cluster.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            m0, r0 = cluster.read_core_state_from_y(y, 0)
+            m1, r1 = cluster.read_core_state_from_y(y, 1)
+            m2, r2 = cluster.read_core_state_from_y(y, 2)
+            m3, r3 = cluster.read_core_state_from_y(y, 3)
+            b0 = m0[c0_addr : c0_addr + c0_len]
+            b2 = m2[c2_addr : c2_addr + c2_len]
+            k0 = sum(1 for a, b in zip(b0, c0_msg.encode("latin-1")) if a == b)
+            k2 = sum(1 for a, b in zip(b2, c2_msg.encode("latin-1")) if a == b)
+            print(f"[verify] vpu8-cluster (4 cores) @ tick {ticks}:")
+            print(f"  Core 0 (Decrypt): PC={r0['PC']:2d} T={r0['T']:2d} buf=\"{_fmt_ascii(b0)}\" ({k0}/{c0_len})")
+            print(f"  Core 1 (Fib):     PC={r1['PC']:2d} T={r1['T']:2d} fib={m1[c1_addr : c1_addr + c1_count]}")
+            print(f"  Core 2 (Decrypt): PC={r2['PC']:2d} T={r2['T']:2d} buf=\"{_fmt_ascii(b2)}\" ({k2}/{c2_len})")
+            print(f"  Core 3 (Counter): PC={r3['PC']:2d} T={r3['T']:2d} count={m3[c3_addr]}/{c3_target}")
+
+    elif args.demo == "life":
+        grid_w, grid_h, cell = 80, 48, 4
+        prog = build_life_program(grid_w=grid_w, grid_h=grid_h, cell_size=cell)
+        grid0 = make_hdmi_life_world(grid_w, grid_h)
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(grid0)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = grid_w * cell, grid_h * cell, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            ref = grid0.copy()
+            for _ in range(ticks):
+                ref = life_step_ref(ref)
+            exp_y = np.repeat(np.repeat(ref, cell, axis=0), cell, axis=1)
+            exact = bool(np.array_equal(y, exp_y))
+            grid = y[cell // 2 :: cell, cell // 2 :: cell]
+            alive = int(np.sum(grid == LIFE_ALIVE))
+            print(
+                f"[verify] life @ gen {ticks}: alive_cells={alive} / {grid_w * grid_h} | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            if not exact:
+                raise SystemExit(1)
+
+    elif args.demo == "wireworld":
+        grid_w, grid_h, cell = 64, 32, 4
+        prog = build_wireworld_program(grid_w=grid_w, grid_h=grid_h, cell_size=cell)
+        grid0 = make_showcase_circuit(grid_w, grid_h)
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(grid0)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = grid_w * cell, grid_h * cell, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            ref = grid0.copy()
+            for _ in range(ticks):
+                ref = wireworld_step_ref(ref)
+            exp_y = np.repeat(np.repeat(ref, cell, axis=0), cell, axis=1)
+            exact = bool(np.array_equal(y, exp_y))
+            grid = y[cell // 2 :: cell, cell // 2 :: cell]
+            heads = int(np.sum(grid == WW_HEAD))
+            tails = int(np.sum(grid == WW_TAIL))
+            copper = int(np.sum(grid == WW_COPPER))
+            print(
+                f"[verify] wireworld @ tick {ticks}: "
+                f"heads={heads} tails={tails} copper={copper} | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            if not exact:
+                raise SystemExit(1)
+
+    elif args.demo == "pong":
+        pong_path = os.path.join(ROOT, "examples", "verilog", "pong.v")
+        with open(pong_path) as f:
+            src = f.read()
+        prog = compile_verilog_to_h264(src, width=320, height=240)
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        # Scripted AI-vs-AI rally with live Frame-1 I_PCM button inputs:
+        # P2 uses built-in Verilog AI (ai_en=1), P1 tracks the ball, with two brief
+        # scripted openings so both players rally AND score during the 120-tick match!
+        st = list(prog.netlist.init_bits)
+        ref_out: dict[str, int] = dict(prog.netlist.init_output_values)
+        for sig in ("bx", "by", "vx", "vy", "p1_y", "p2_y", "s1", "s2"):
+            ref_out[sig] = prog.netlist.decode_state(st)[sig]
+        inputs_per_tick: list[dict[str, int]] = []
+        for t in range(ticks):
+            cur = prog.netlist.decode_state(st)
+            by, p1_y = cur["by"], cur["p1_y"]
+            if 32 <= t < 48:
+                p1_up, p1_dn = 1, 0
+            else:
+                p1_up = 1 if by < p1_y + 1 else 0
+                p1_dn = 1 if by > p1_y + 2 else 0
+            if 102 <= t < 120:
+                ai_en, p2_up, p2_dn = 0, 0, 1
+            else:
+                ai_en, p2_up, p2_dn = 1, 0, 0
+            inp = {
+                "p1_up": p1_up,
+                "p1_dn": p1_dn,
+                "p2_up": p2_up,
+                "p2_dn": p2_dn,
+                "ai_en": ai_en,
+                "rst": 0,
+            }
+            inputs_per_tick.append(inp)
+            st, ref_out = prog.netlist.eval_tick(st, inp)
+
+        raw_stream = prog.full_stream(ticks, inputs_per_tick=inputs_per_tick)
+        total_frames = 1 + ticks * loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            out = prog.read_outputs_from_y(y)
+            exact = out == ref_out
+            print(
+                f"[verify] pong @ tick {ticks}: "
+                f"ball=({out['bx']},{out['by']}) vel=({out['vx']},{out['vy']}) "
+                f"p1_y={out['p1_y']} p2_y={out['p2_y']} "
+                f"score={out['s1']}-{out['s2']} "
+                f"seg=({out['seg1']:07b},{out['seg2']:07b}) | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            if not exact:
+                print(f"  expected={ref_out}\n  got     ={out}")
+                raise SystemExit(1)
+
+    elif args.demo == "nn":
+        model = get_pretrained_model()
+        nn = compile_nn_to_h264(model, width=320, height=240)
+        width, height, loop_frames = nn.width, nn.height, nn.num_frames
+
+        if args.digit == "all":
+            selected = list(SHOWCASE_DIGITS[:10])
+        elif args.digit.isdigit() and 0 <= int(args.digit) <= 9:
+            selected = [SHOWCASE_DIGITS[int(args.digit)]]
+        else:
+            ap.error("--digit must be 'all' or an integer in 0..9")
+
+        raw_stream = b"".join(nn.infer_stream(img) for _, _, img in selected)
+        per_digit_frames = 1 + nn.num_frames
+        ticks = len(selected)
+        total_frames = len(selected) * per_digit_frames
+
+        def _verify_nn() -> None:
+            indices = [i * per_digit_frames + nn.num_frames for i in range(len(selected))]
+            ys = _decode_frames_y(out_path, width, height, indices)
+            offset = model.logit_offset
+            all_exact = True
+            correct = 0
+            print(f"[verify] nn ({len(selected)} digit(s), {nn.num_frames} B-frames/digit):")
+            for (label, name, img), y in zip(selected, ys):
+                hidden, logits, pred = nn.read_outputs_from_y(y)
+                ref_h, ref_l, ref_p = nn.forward_ref(img)
+                exact = bool(np.array_equal(hidden, ref_h) and np.array_equal(logits, ref_l) and pred == ref_p)
+                if not exact:
+                    all_exact = False
+                if pred == label:
+                    correct += 1
+                top3 = np.argsort(logits)[::-1][:3]
+                top_str = ", ".join(f"{int(c)}:{int(logits[c]) - offset:+d}({int(logits[c])})" for c in top3)
+                print(
+                    f"  {name:18s} label={label} pred={pred} top3=[{top_str}] | "
+                    f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+                )
+            print(f"  summary: {correct}/{len(selected)} correct | bit_exact={'PASS' if all_exact else 'MISMATCH'}")
+            if not all_exact:
+                raise SystemExit(1)
+
+        custom_verify_fn = _verify_nn
+
+    elif args.demo == "verilog-7seg":
+        cnt_path = os.path.join(ROOT, "examples", "verilog", "counter_7seg.v")
+        with open(cnt_path) as f:
+            src = f.read()
+        vis = make_7seg_visual_layout(320, 240, "seg")
+        prog = compile_verilog_to_h264(src, width=320, height=240, visual_output_cells=vis)
+        init_bytes = prog.sps_pps_bytes + prog.boot_frame()
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        st = list(prog.netlist.init_bits)
+        ref_out = {
+            "count": prog.netlist.decode_state(st)["count"],
+            "seg": prog.netlist.init_output_values["seg"],
+        }
+        for _ in range(ticks):
+            st, ref_out = prog.netlist.eval_tick(st, None)
+
+        def verify_fn(y: np.ndarray) -> None:
+            out = prog.read_outputs_from_y(y)
+            exact = out == ref_out and out["count"] == (ticks % 10)
+            vis_ok = True
+            for bit_i, cells in enumerate(vis["seg"]):
+                want = 1 if ((out["seg"] >> bit_i) & 1) else 0
+                for gx, gy in cells:
+                    got = 1 if int(y[gy * 8 + 4, gx * 8 + 4]) >= 64 else 0
+                    if got != want:
+                        vis_ok = False
+            print(
+                f"[verify] verilog-7seg @ tick {ticks}: "
+                f"count={out['count']} seg=0b{out['seg']:07b} | "
+                f"visual_7seg={'PASS' if vis_ok else 'MISMATCH'} "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            if not (exact and vis_ok):
+                raise SystemExit(1)
+
+    elif args.demo == "verilog-simon":
+        sim_path = os.path.join(ROOT, "examples", "verilog", "simon_cipher.v")
+        with open(sim_path) as f:
+            src = f.read()
+        prog = compile_verilog_to_h264(src, width=320, height=240)
+        init_bytes = prog.sps_pps_bytes + prog.boot_frame()
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        st = list(prog.netlist.init_bits)
+        ref_out = prog.netlist.decode_state(st)
+        for _ in range(ticks):
+            st, ref_out = prog.netlist.eval_tick(st, None)
+
+        def verify_fn(y: np.ndarray) -> None:
+            out = prog.read_outputs_from_y(y)
+            exact = out == ref_out
+            print(
+                f"[verify] verilog-simon @ tick {ticks}: "
+                f"left=0x{out['left']:02x} right=0x{out['right']:02x} "
+                f"round_key=0x{out['round_key']:02x} round={out['round']} | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            if not exact:
+                print(f"  expected={ref_out}\n  got     ={out}")
+                raise SystemExit(1)
+
+    else:
+        raise AssertionError(f"Unknown demo: {args.demo}")
+
+    if raw_stream is not None:
+        assert total_frames is not None
+        h264_size = _write_raw_stream(out_path, raw_stream)
+    else:
+        total_frames = 1 + ticks * loop_frames
+        h264_size = _write_h264_stream(out_path, init_bytes, loop_bytes, ticks)
+
+    print(
+        f"wrote {out_path}: demo={args.demo} {width}x{height} "
+        f"ticks={ticks} frames={total_frames} ({loop_frames}f/tick) size={_fmt_size(h264_size)}"
+    )
+
+    if args.mp4:
+        mp4_size = _wrap_mp4(out_path, args.mp4, args.fps)
+        print(f"wrote {args.mp4}: lossless copy @ {args.fps:g} fps size={_fmt_size(mp4_size)}")
+
+    if args.verify:
+        if custom_verify_fn is not None:
+            custom_verify_fn()
+        else:
+            final_y = _decode_final_y(out_path, width, height, ticks * loop_frames)
+            verify_fn(final_y)
+
+
+if __name__ == "__main__":
+    main()

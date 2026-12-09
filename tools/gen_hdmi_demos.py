@@ -1,27 +1,38 @@
 #!/usr/bin/env python3
-"""Generate LZSS-compressed C stream headers for standalone Wireworld & VPU-8 HDMI demos."""
+"""Generate LZSS-compressed C stream headers for all 7 standalone HDMI silicon demos."""
 from __future__ import annotations
 
 import argparse
 import os
 import sys
 
+import numpy as np
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from vpu8.cpu import build_vpu8_netlist, compile_vpu8_program, make_fibonacci_program, make_mini_fib_program
-from vpu8.h264 import encode_pps_nal, encode_sps_nal
-from vpu8.runtime.pi import _lz_encode
-from vpu8.wireworld import (
-    WW_EMPTY,
-    add_clock_loop,
-    add_diode,
-    blank_grid,
-    build_wireworld_program,
-    draw_wire_h,
-    draw_wire_v,
+from vpu8.cpu import (
+    build_vpu8_netlist,
+    compile_vpu8_cluster,
+    compile_vpu8_program,
+    make_counter_program,
+    make_decrypt_program,
+    make_mini_fib_program,
 )
+from vpu8.h264 import (
+    ebsp_to_rbsp,
+    encode_idr_ipcm_frame,
+    encode_pps_nal,
+    encode_sps_nal,
+    rbsp_to_ebsp,
+    split_annex_b,
+)
+from vpu8.life import build_life_program, make_hdmi_life_world
+from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
+from vpu8.runtime.pi import _lz_encode
+from vpu8.verilog import compile_verilog_to_h264, make_7seg_visual_layout
+from vpu8.wireworld import build_wireworld_program, make_showcase_circuit
 
 
 def _c_array(name: str, data: bytes) -> str:
@@ -32,38 +43,129 @@ def _c_array(name: str, data: bytes) -> str:
     return f"static const uint8_t {name}[{len(data)}] = {{\n" + "\n".join(lines) + "\n};\n"
 
 
-def make_hdmi_wireworld_circuit(w: int = 64, h: int = 32) -> object:
-    """Visual 64x32 Wireworld silicon canvas with dual clocks, diodes, and bus lines."""
-    g = blank_grid(w, h)
-    # Row 1: fast 6x3 clock driving forward diode across top copper highway
-    add_clock_loop(g, 2, 2, width=6, height=3)
-    draw_wire_h(g, 8, 16, 3)
-    add_diode(g, 17, 3, forward=True)
-    draw_wire_h(g, 20, w - 3, 3)
-    draw_wire_v(g, w - 3, 3, 9)
-    draw_wire_h(g, 20, w - 3, 9)
+def _fmt_coords(
+    name: str,
+    bits: list[int],
+    state_coords: dict[int, tuple[int, int]],
+    dim_macro: str | None = None,
+) -> str:
+    pairs = ", ".join(
+        f"{{{state_coords[s][0] * 8 + 4}, {state_coords[s][1] * 8 + 4}}}"
+        for s in bits
+    )
+    dim = dim_macro if dim_macro is not None else str(len(bits))
+    return f"static const uint16_t {name}[{dim}][2] = {{ {pairs} }};\n"
 
-    # Row 13: second 8x3 clock hitting a reverse diode (shows signal blocking!)
-    add_clock_loop(g, 2, 13, width=8, height=3)
-    draw_wire_h(g, 10, 16, 14)
-    add_diode(g, 17, 14, forward=False)
-    draw_wire_h(g, 20, w - 3, 14)
 
-    # Row 21: wide 12x5 oscillator ring driving parallel forward tap branches
-    add_clock_loop(g, 2, 21, width=12, height=5)
-    draw_wire_h(g, 14, 24, 23)
-    add_diode(g, 25, 23, forward=True)
-    draw_wire_h(g, 28, w - 3, 23)
-    draw_wire_v(g, 40, 23, 28)
-    draw_wire_h(g, 40, w - 3, 28)
-    assert g.shape == (h, w) and g.dtype.name == "uint8"
-    return g
+def _assert_tape_layout(
+    state_layout: dict[str, list[int]],
+    state_coords: dict[int, tuple[int, int]],
+    mem_size: int,
+    w8: int,
+) -> None:
+    """Verify tape bit (byte_idx, bit_idx) sits strictly at linear cell s_idx = byte_idx*8 + bit_idx."""
+    for byte_idx in range(mem_size):
+        bits = state_layout[f"TAPE_{byte_idx}"]
+        assert len(bits) == 8, f"TAPE_{byte_idx} expected 8 bits, got {len(bits)}"
+        for bit_idx, s_idx in enumerate(bits):
+            expected_s = byte_idx * 8 + bit_idx
+            assert s_idx == expected_s, f"TAPE_{byte_idx}[{bit_idx}] s_idx={s_idx} != {expected_s}"
+            expected_xy = (expected_s % w8, expected_s // w8)
+            assert state_coords[s_idx] == expected_xy, (
+                f"TAPE_{byte_idx}[{bit_idx}] coords={state_coords[s_idx]} != {expected_xy}"
+            )
+
+
+def generate_vpu8_header(out_path: str, width: int = 320, height: int = 240) -> None:
+    mem_size = 64
+    w8 = width // 8
+
+    nl = build_vpu8_netlist(mem_size)
+    prog = compile_vpu8_program(nl, width=width, height=height)
+    _assert_tape_layout(nl.state_layout, prog.state_coords, mem_size, w8)
+
+    num_state = sum(len(v) for v in nl.state_layout.values())
+    tape_rows_px = ((mem_size * 8) // w8) * 8
+    state_rows_px = ((num_state + w8 - 1) // w8) * 8
+
+    # 3 selectable Frame-0 programs sharing the exact same hardware loop
+    img_decrypt, decrypt_addr, decrypt_len = make_decrypt_program(
+        mem_size, plaintext="DECODED BY H264!", key_init=73, key_step=29
+    )
+    fib_count = 8
+    img_fib, fib_addr = make_mini_fib_program(mem_size, count=fib_count)
+    cnt_target = 42
+    img_counter, cnt_addr = make_counter_program(mem_size, target=cnt_target)
+
+    sps_pps = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps)
+    init_decrypt = sps_pps + prog.boot_frame(img_decrypt)
+    init_fib = sps_pps + prog.boot_frame(img_fib)
+    init_counter = sps_pps + prog.boot_frame(img_counter)
+    loop_bytes = prog.loop_bytes
+
+    init_decrypt_lz = _lz_encode(init_decrypt)
+    init_fib_lz = _lz_encode(init_fib)
+    init_counter_lz = _lz_encode(init_counter)
+    loop_lz = _lz_encode(loop_bytes)
+    max_init_len = max(len(init_decrypt), len(init_fib), len(init_counter))
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define VPU8_WIDTH {width}u\n"
+        f"#define VPU8_HEIGHT {height}u\n"
+        f"#define VPU8_MEM_SIZE {mem_size}u\n"
+        f"#define VPU8_W8 {w8}u\n"
+        f"#define VPU8_T_BITS {len(nl.state_layout['T'])}u\n"
+        f"#define VPU8_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define VPU8_LOOP_LEN {len(loop_bytes)}u\n"
+        f"#define VPU8_TAPE_ROWS_PX {tape_rows_px}u\n"
+        f"#define VPU8_STATE_ROWS_PX {state_rows_px}u\n\n"
+        f"#define VPU8_INIT_DECRYPT_LEN {len(init_decrypt)}u\n"
+        f"#define VPU8_DECRYPT_ADDR {decrypt_addr}u\n"
+        f"#define VPU8_DECRYPT_LEN {decrypt_len}u\n\n"
+        f"#define VPU8_INIT_FIB_LEN {len(init_fib)}u\n"
+        f"#define VPU8_FIB_ADDR {fib_addr}u\n"
+        f"#define VPU8_FIB_COUNT {fib_count}u\n\n"
+        f"#define VPU8_INIT_COUNTER_LEN {len(init_counter)}u\n"
+        f"#define VPU8_CNT_ADDR {cnt_addr}u\n"
+        f"#define VPU8_CNT_TARGET {cnt_target}u\n\n"
+        f"#define VPU8_MAX_INIT_LEN {max_init_len}u\n"
+        "#define VPU8_INIT_LEN VPU8_INIT_DECRYPT_LEN\n"
+        "#define vpu8_init_lz vpu8_init_decrypt_lz\n\n"
+        + _c_array("vpu8_init_decrypt_lz", init_decrypt_lz)
+        + "\n"
+        + _c_array("vpu8_init_fib_lz", init_fib_lz)
+        + "\n"
+        + _c_array("vpu8_init_counter_lz", init_counter_lz)
+        + "\n"
+        + _c_array("vpu8_loop_lz", loop_lz)
+        + "\n"
+        + _fmt_coords("vpu8_pc_xy", nl.state_layout["PC"], prog.state_coords)
+        + _fmt_coords("vpu8_a_xy", nl.state_layout["A"], prog.state_coords)
+        + _fmt_coords("vpu8_b_xy", nl.state_layout["B"], prog.state_coords)
+        + _fmt_coords("vpu8_c_xy", nl.state_layout["C"], prog.state_coords)
+        + _fmt_coords("vpu8_vala_xy", nl.state_layout["ValA"], prog.state_coords)
+        + _fmt_coords("vpu8_t_xy", nl.state_layout["T"], prog.state_coords, dim_macro="VPU8_T_BITS")
+        + _fmt_coords("vpu8_s_xy", nl.state_layout["S"], prog.state_coords)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {prog.loop_frames}f/tick):\n"
+        f"  init_decrypt={len(init_decrypt)}B (lz {len(init_decrypt_lz)}B), "
+        f"init_fib={len(init_fib)}B (lz {len(init_fib_lz)}B), "
+        f"init_counter={len(init_counter)}B (lz {len(init_counter_lz)}B)\n"
+        f"  loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_decrypt_lz) + len(init_fib_lz) + len(init_counter_lz) + len(loop_lz)}B"
+    )
 
 
 def generate_wireworld_header(out_path: str) -> None:
     grid_w, grid_h, cell = 64, 32, 4
     prog = build_wireworld_program(grid_w=grid_w, grid_h=grid_h, cell_size=cell)
-    grid0 = make_hdmi_wireworld_circuit(grid_w, grid_h)
+    grid0 = make_showcase_circuit(grid_w, grid_h)
     init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(grid0)
     loop_bytes = prog.loop_bytes
 
@@ -72,6 +174,9 @@ def generate_wireworld_header(out_path: str) -> None:
     content = (
         "#pragma once\n"
         "#include <stdint.h>\n\n"
+        f"#define WW_GRID_W {grid_w}u\n"
+        f"#define WW_GRID_H {grid_h}u\n"
+        f"#define WW_CELL_SIZE {cell}u\n"
         f"#define WW_WIDTH {grid_w * cell}u\n"
         f"#define WW_HEIGHT {grid_h * cell}u\n"
         f"#define WW_LOOP_FRAMES {prog.loop_frames}u\n"
@@ -84,65 +189,516 @@ def generate_wireworld_header(out_path: str) -> None:
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         f.write(content)
-    print(f"wrote {out_path}: init={len(init_bytes)} (lz {len(init_lz)}), loop={len(loop_bytes)} (lz {len(loop_lz)})")
+    print(
+        f"wrote {out_path} ({grid_w * cell}x{grid_h * cell}, {prog.loop_frames}f/tick):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_lz) + len(loop_lz)}B"
+    )
 
 
-def generate_vpu8_header(out_path: str, width: int, height: int) -> None:
-    if width >= 1280:
-        mem_size = 128
-        img, _ = make_fibonacci_program(mem_size, count=10)
-    else:
-        mem_size = 64
-        img, _ = make_mini_fib_program(mem_size, count=8)
-
-    nl = build_vpu8_netlist(mem_size)
-    prog = compile_vpu8_program(nl, width=width, height=height)
-    init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(img)
+def generate_life_header(out_path: str) -> None:
+    grid_w, grid_h, cell = 80, 48, 4
+    prog = build_life_program(grid_w=grid_w, grid_h=grid_h, cell_size=cell)
+    grid0 = make_hdmi_life_world(grid_w, grid_h)
+    init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(grid0)
     loop_bytes = prog.loop_bytes
 
     init_lz = _lz_encode(init_bytes)
     loop_lz = _lz_encode(loop_bytes)
-
-    def fmt_coords(name: str, bits: list[int]) -> str:
-        pairs = ", ".join(
-            f"{{{prog.state_coords[s][0] * 8 + 4}, {prog.state_coords[s][1] * 8 + 4}}}"
-            for s in bits
-        )
-        return f"static const uint16_t {name}[{len(bits)}][2] = {{ {pairs} }};\n"
-
     content = (
         "#pragma once\n"
         "#include <stdint.h>\n\n"
-        f"#define VPU8_WIDTH {width}u\n"
-        f"#define VPU8_HEIGHT {height}u\n"
-        f"#define VPU8_MEM_SIZE {mem_size}u\n"
-        f"#define VPU8_LOOP_FRAMES {prog.loop_frames}u\n"
-        f"#define VPU8_INIT_LEN {len(init_bytes)}u\n"
-        f"#define VPU8_LOOP_LEN {len(loop_bytes)}u\n"
-        f"#define VPU8_T_BITS {len(nl.state_layout['T'])}u\n\n"
-        + _c_array("vpu8_init_lz", init_lz)
+        f"#define LIFE_GRID_W {grid_w}u\n"
+        f"#define LIFE_GRID_H {grid_h}u\n"
+        f"#define LIFE_CELL_SIZE {cell}u\n"
+        f"#define LIFE_WIDTH {grid_w * cell}u\n"
+        f"#define LIFE_HEIGHT {grid_h * cell}u\n"
+        f"#define LIFE_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define LIFE_INIT_LEN {len(init_bytes)}u\n"
+        f"#define LIFE_LOOP_LEN {len(loop_bytes)}u\n\n"
+        + _c_array("life_init_lz", init_lz)
         + "\n"
-        + _c_array("vpu8_loop_lz", loop_lz)
-        + "\n"
-        + fmt_coords("vpu8_pc_xy", nl.state_layout["PC"])
-        + fmt_coords("vpu8_t_xy", nl.state_layout["T"])
+        + _c_array("life_loop_lz", loop_lz)
     )
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         f.write(content)
-    print(f"wrote {out_path} ({width}x{height}): init={len(init_bytes)} (lz {len(init_lz)}), loop={len(loop_bytes)} (lz {len(loop_lz)})")
+    print(
+        f"wrote {out_path} ({grid_w * cell}x{grid_h * cell}, {prog.loop_frames}f/tick):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_lz) + len(loop_lz)}B"
+    )
+
+
+def generate_cluster_header(out_path: str) -> None:
+    mem_size = 64
+    cols, rows = 2, 2
+    core_w, core_h = 320, 240
+    w8 = core_w // 8
+
+    cluster = compile_vpu8_cluster(
+        mem_size=mem_size,
+        cols=cols,
+        rows=rows,
+        core_width=core_w,
+        core_height=core_h,
+    )
+    nl = cluster.netlist
+    _assert_tape_layout(nl.state_layout, cluster.local_state_coords, mem_size, w8)
+
+    num_state = sum(len(v) for v in nl.state_layout.values())
+    tape_rows_px = ((mem_size * 8) // w8) * 8
+    state_rows_px = ((num_state + w8 - 1) // w8) * 8
+
+    # Boot 4 distinct programs simultaneously in Frame 0
+    img_c0, c0_addr, c0_len = make_decrypt_program(
+        mem_size, plaintext="CORE0: H264!", key_init=73, key_step=29
+    )
+    c1_count = 8
+    img_c1, c1_addr = make_mini_fib_program(mem_size, count=c1_count)
+    img_c2, c2_addr, c2_len = make_decrypt_program(
+        mem_size, plaintext="CORE2: SIMD!", key_init=41, key_step=17
+    )
+    c3_target = 99
+    img_c3, c3_addr = make_counter_program(mem_size, target=c3_target)
+
+    init_bytes = (
+        encode_sps_nal(cluster.sps)
+        + encode_pps_nal(cluster.pps)
+        + cluster.boot_frame([img_c0, img_c1, img_c2, img_c3])
+    )
+    loop_bytes = cluster.loop_bytes
+
+    init_lz = _lz_encode(init_bytes)
+    loop_lz = _lz_encode(loop_bytes)
+
+    origins = ", ".join(
+        f"{{{cx * core_w}, {cy * core_h}}}"
+        for cy in range(rows)
+        for cx in range(cols)
+    )
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define CLUSTER_WIDTH {cluster.width}u\n"
+        f"#define CLUSTER_HEIGHT {cluster.height}u\n"
+        f"#define CLUSTER_COLS {cols}u\n"
+        f"#define CLUSTER_ROWS {rows}u\n"
+        f"#define CLUSTER_NUM_CORES {cluster.num_cores}u\n"
+        f"#define CLUSTER_CORE_W {core_w}u\n"
+        f"#define CLUSTER_CORE_H {core_h}u\n"
+        f"#define CLUSTER_MEM_SIZE {mem_size}u\n"
+        f"#define CLUSTER_W8 {w8}u\n"
+        f"#define CLUSTER_T_BITS {len(nl.state_layout['T'])}u\n"
+        f"#define CLUSTER_LOOP_FRAMES {cluster.loop_frames}u\n"
+        f"#define CLUSTER_INIT_LEN {len(init_bytes)}u\n"
+        f"#define CLUSTER_LOOP_LEN {len(loop_bytes)}u\n"
+        f"#define CLUSTER_TAPE_ROWS_PX {tape_rows_px}u\n"
+        f"#define CLUSTER_STATE_ROWS_PX {state_rows_px}u\n\n"
+        f"#define CLUSTER_C0_ADDR {c0_addr}u\n"
+        f"#define CLUSTER_C0_LEN {c0_len}u\n"
+        f"#define CLUSTER_C1_ADDR {c1_addr}u\n"
+        f"#define CLUSTER_C1_COUNT {c1_count}u\n"
+        f"#define CLUSTER_C2_ADDR {c2_addr}u\n"
+        f"#define CLUSTER_C2_LEN {c2_len}u\n"
+        f"#define CLUSTER_C3_ADDR {c3_addr}u\n"
+        f"#define CLUSTER_C3_TARGET {c3_target}u\n\n"
+        f"static const uint16_t cluster_core_origin[{cluster.num_cores}][2] = {{ {origins} }};\n"
+        + _fmt_coords("cluster_pc_xy", nl.state_layout["PC"], cluster.local_state_coords)
+        + _fmt_coords("cluster_t_xy", nl.state_layout["T"], cluster.local_state_coords, dim_macro="CLUSTER_T_BITS")
+        + _fmt_coords("cluster_s_xy", nl.state_layout["S"], cluster.local_state_coords)
+        + "\n"
+        + _c_array("cluster_init_lz", init_lz)
+        + "\n"
+        + _c_array("cluster_loop_lz", loop_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({cluster.width}x{cluster.height}, {cluster.num_cores} cores, {cluster.loop_frames}f/tick):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_lz) + len(loop_lz)}B"
+    )
+
+
+def _fmt_cell_coords(name: str, coords: list[tuple[int, int]], cell: int = 8) -> str:
+    half = cell // 2
+    pairs = ", ".join(f"{{{gx * cell + half}, {gy * cell + half}}}" for gx, gy in coords)
+    return f"static const uint16_t {name}[{len(coords)}][2] = {{ {pairs} }};\n"
+
+
+def generate_pong_header(out_path: str, width: int = 320, height: int = 240) -> None:
+    pong_path = os.path.join(ROOT, "examples", "verilog", "pong.v")
+    with open(pong_path) as f:
+        src = f.read()
+
+    prog = compile_verilog_to_h264(src, width=width, height=height)
+    tpl = prog.export_c_patch_template()
+
+    assert prog.loop_frames == 32, f"Expected Pong loop_frames=32, got {prog.loop_frames}"
+    assert prog.num_in_mbs == 2, f"Expected Pong num_in_mbs=2, got {prog.num_in_mbs}"
+    assert tpl["nal_header"] == 0x41, f"Unexpected nal_header: {tpl['nal_header']:#x}"
+    assert tpl["inter_ipcm_header"] == b"\x83\x10", f"Unexpected inter_ipcm_header: {tpl['inter_ipcm_header']!r}"
+    assert tpl["rbsp_trailer"] == b"\x80", f"Unexpected rbsp_trailer: {tpl['rbsp_trailer']!r}"
+
+    input_order = ["p1_up", "p1_dn", "p2_up", "p2_dn", "ai_en", "rst"]
+    in_map: list[tuple[int, int]] = []
+    for name in input_order:
+        pins = tpl["input_signals"][name]
+        assert len(pins) == 1, f"Expected 1-bit input {name}, got {pins}"
+        pin_idx = pins[0]
+        mb_off = pin_idx // 4
+        quad = pin_idx % 4
+        assert mb_off in (0, 1) and quad in (0, 1, 2, 3)
+        in_map.append((mb_off, quad))
+
+    f1_prefix = tpl["frame1_rbsp_prefix"]
+    assert len(f1_prefix) > 0
+
+    # Exhaustively verify C Frame-1 live-input RBSP patcher matches encode_frame1_for_inputs BIT-FOR-BIT
+    # for all 2^6 = 64 controller input combinations!
+    chroma_128 = bytes([128]) * 128
+    for mask in range(1 << len(input_order)):
+        inp_dict = {name: (mask >> i) & 1 for i, name in enumerate(input_order)}
+        ref_f1 = prog.encode_frame1_for_inputs(inp_dict)
+
+        mb_quads = [[0x00, 0x00, 0x00, 0x00] for _ in range(prog.num_in_mbs)]
+        for i, (mb_off, quad) in enumerate(in_map):
+            if (mask >> i) & 1:
+                mb_quads[mb_off][quad] = 0x7F
+
+        rbsp = bytearray(f1_prefix)
+        for mb_i in range(prog.num_in_mbs):
+            if mb_i > 0:
+                rbsp.append(0x83)
+                rbsp.append(0x10)
+            q0, q1, q2, q3 = mb_quads[mb_i]
+            top_row = bytes([q0]) * 8 + bytes([q1]) * 8
+            bot_row = bytes([q2]) * 8 + bytes([q3]) * 8
+            rbsp.extend(top_row * 8)
+            rbsp.extend(bot_row * 8)
+            rbsp.extend(chroma_128)
+        rbsp.append(0x80)
+
+        patched_f1 = b"\x00\x00\x00\x01" + rbsp_to_ebsp(bytes([0x41]) + bytes(rbsp))
+        assert patched_f1 == ref_f1, f"Pong Frame-1 patch mismatch for mask=0x{mask:02x}"
+
+    # Verify state outputs share state_coords
+    for sig in ("bx", "by", "vx", "vy", "p1_y", "p2_y", "s1", "s2"):
+        expected = [prog.state_coords[s] for s in prog.netlist.state_signals[sig]]
+        assert prog.output_coords[sig] == expected, f"Output {sig} coords mismatch state_coords"
+
+    all_fixed_y = [gy for _, gy in prog.state_coords.values()] + [
+        gy for coords in prog.output_coords.values() for _, gy in coords
+    ]
+    state_rows_px = (max(all_fixed_y) + 1) * 8
+
+    init_bytes = tpl["sps_pps_bytes"] + tpl["boot_frame_bytes"]
+    tail_bytes = tpl["frames_2_to_K_bytes"]
+
+    init_lz = _lz_encode(init_bytes)
+    f1_prefix_lz = _lz_encode(f1_prefix)
+    tail_lz = _lz_encode(tail_bytes)
+
+    in_map_str = ", ".join(f"{{{m}, {q}}}" for m, q in in_map)
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define PONG_WIDTH {width}u\n"
+        f"#define PONG_HEIGHT {height}u\n"
+        f"#define PONG_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define PONG_NUM_IN_MBS {prog.num_in_mbs}u\n"
+        f"#define PONG_INIT_LEN {len(init_bytes)}u\n"
+        f"#define PONG_F1_PREFIX_LEN {len(f1_prefix)}u\n"
+        f"#define PONG_TAIL_LEN {len(tail_bytes)}u\n"
+        "#define PONG_F1_NAL_HDR 0x41u\n"
+        "#define PONG_INTER_MB_0 0x83u\n"
+        "#define PONG_INTER_MB_1 0x10u\n"
+        f"#define PONG_STATE_ROWS_PX {state_rows_px}u\n\n"
+        "/* Input pin order: 0=p1_up, 1=p1_dn, 2=p2_up, 3=p2_dn, 4=ai_en, 5=rst -> {mb_off, quad} */\n"
+        f"static const uint8_t pong_in_map[6][2] = {{ {in_map_str} }};\n\n"
+        + _fmt_cell_coords("pong_bx_xy", prog.output_coords["bx"])
+        + _fmt_cell_coords("pong_by_xy", prog.output_coords["by"])
+        + _fmt_cell_coords("pong_vx_xy", prog.output_coords["vx"])
+        + _fmt_cell_coords("pong_vy_xy", prog.output_coords["vy"])
+        + _fmt_cell_coords("pong_p1y_xy", prog.output_coords["p1_y"])
+        + _fmt_cell_coords("pong_p2y_xy", prog.output_coords["p2_y"])
+        + _fmt_cell_coords("pong_s1_xy", prog.output_coords["s1"])
+        + _fmt_cell_coords("pong_s2_xy", prog.output_coords["s2"])
+        + _fmt_cell_coords("pong_seg1_xy", prog.output_coords["seg1"])
+        + _fmt_cell_coords("pong_seg2_xy", prog.output_coords["seg2"])
+        + "\n"
+        + _c_array("pong_init_lz", init_lz)
+        + "\n"
+        + _c_array("pong_f1_prefix_lz", f1_prefix_lz)
+        + "\n"
+        + _c_array("pong_tail_lz", tail_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {prog.loop_frames}f/tick, {prog.netlist.num_gates} gates, "
+        f"64/64 F1 patch bit-exact):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"f1_prefix={len(f1_prefix)}B (lz {len(f1_prefix_lz)}B), "
+        f"tail={len(tail_bytes)}B (lz {len(tail_lz)}B), "
+        f"total_lz={len(init_lz) + len(f1_prefix_lz) + len(tail_lz)}B"
+    )
+
+
+def _short_nn_sample_name(digit: int, raw_name: str) -> str:
+    if not raw_name.endswith("_noisy"):
+        return f"{digit} CLEAN"
+    # e.g. digit_0_slanted_noisy -> "0 SLANT NOISY"
+    stem = raw_name.removeprefix(f"digit_{digit}_").removesuffix("_noisy")
+    short_map = {
+        "slanted": "SLANT",
+        "hooked": "HOOK",
+    }
+    style = short_map.get(stem, stem.upper())
+    label = f"{digit} {style} NOISY"
+    assert len(label) < 16, f"Sample name {label!r} too long for char[16]"
+    return label
+
+
+def generate_nn_header(out_path: str, width: int = 320, height: int = 240) -> None:
+    model = get_pretrained_model()
+    nn = compile_nn_to_h264(model, width=width, height=height)
+
+    assert nn.width == 320 and nn.height == 240
+    assert nn.num_frames == 16
+    assert model.input_scale == 8
+    assert model.logit_offset == 120
+    assert len(SHOWCASE_DIGITS) == 20
+
+    zero_digit = np.zeros((8, 8), dtype=np.uint8)
+    boot_zero = nn.boot_frame(zero_digit)
+    nals = split_annex_b(boot_zero)
+    assert len(nals) == 3, f"Expected 3 NALs (SPS+PPS+IDR), got {len(nals)}"
+    assert (nals[0][0] & 0x1F) == 7 and (nals[1][0] & 0x1F) == 8
+    assert nals[2][0] == 0x65, f"Expected IDR NAL header 0x65, got {nals[2][0]:#x}"
+
+    sps_pps = encode_sps_nal(nn.sps) + encode_pps_nal(nn.pps)
+    assert boot_zero.startswith(sps_pps)
+
+    idr_rbsp = ebsp_to_rbsp(nals[2][1:])
+    assert sps_pps + b"\x00\x00\x00\x01\x65" + rbsp_to_ebsp(idr_rbsp) == boot_zero
+
+    # Locate exact byte offsets in idr_rbsp for each of the 16 input MBs (my=1..4, mx=1..4)
+    base_y = nn.render_boot_y(zero_digit)
+    input_mb_off: list[int] = []
+    for my in range(1, 5):
+        for mx in range(1, 5):
+            probe_y = base_y.copy()
+            probe_y[my * 16, mx * 16] = 0x55
+            probe_idr = encode_idr_ipcm_frame(nn.sps, probe_y, frame_num=0, poc_lsb=0, pps=nn.pps)
+            probe_nals = split_annex_b(probe_idr)
+            assert len(probe_nals) == 1 and probe_nals[0][0] == 0x65
+            probe_rbsp = ebsp_to_rbsp(probe_nals[0][1:])
+            assert len(probe_rbsp) == len(idr_rbsp)
+            diffs = [i for i, (a, b) in enumerate(zip(idr_rbsp, probe_rbsp)) if a != b]
+            assert len(diffs) == 1, f"Expected 1 diff byte for MB ({mx},{my}), got {diffs}"
+            off = diffs[0]
+            # Sanity-check the 256 luma bytes of this zeroed input MB are all 0x00
+            assert idr_rbsp[off : off + 256] == b"\x00" * 256
+            input_mb_off.append(off)
+
+    # Verify patching idr_rbsp at input_mb_off[16] + EBSP matches nn.boot_frame(digit) BIT-FOR-BIT
+    # across all 20 SHOWCASE_DIGITS plus all-ones!
+    test_digits = [img for _, _, img in SHOWCASE_DIGITS] + [np.ones((8, 8), dtype=np.uint8)]
+    scale = model.input_scale
+    for idx, digit in enumerate(test_digits):
+        patched = bytearray(idr_rbsp)
+        for mb_row in range(4):
+            for mb_col in range(4):
+                off = input_mb_off[mb_row * 4 + mb_col]
+                v00 = scale if digit[mb_row * 2, mb_col * 2] else 0
+                v01 = scale if digit[mb_row * 2, mb_col * 2 + 1] else 0
+                v10 = scale if digit[mb_row * 2 + 1, mb_col * 2] else 0
+                v11 = scale if digit[mb_row * 2 + 1, mb_col * 2 + 1] else 0
+                top = bytes([v00]) * 8 + bytes([v01]) * 8
+                bot = bytes([v10]) * 8 + bytes([v11]) * 8
+                patched[off : off + 128] = top * 8
+                patched[off + 128 : off + 256] = bot * 8
+        rebuilt = sps_pps + b"\x00\x00\x00\x01\x65" + rbsp_to_ebsp(bytes(patched))
+        expected = nn.boot_frame(digit)
+        assert rebuilt == expected, f"NN IDR RBSP patch mismatch on test digit #{idx}"
+
+    idr_rbsp_lz = _lz_encode(idr_rbsp)
+    net_lz = _lz_encode(nn.net_bytes)
+
+    # Pack 20 showcase digits: 8 bytes each (bit 7 = col 0 .. bit 0 = col 7)
+    sample_bit_rows: list[str] = []
+    sample_labels: list[int] = []
+    sample_names: list[str] = []
+    for label, raw_name, img in SHOWCASE_DIGITS:
+        row_bytes: list[int] = []
+        for r in range(8):
+            b = 0
+            for c in range(8):
+                if img[r, c]:
+                    b |= 1 << (7 - c)
+            row_bytes.append(b)
+        sample_bit_rows.append("    { " + ", ".join(f"0x{b:02x}" for b in row_bytes) + " },")
+        sample_labels.append(label)
+        sample_names.append(_short_nn_sample_name(label, raw_name))
+
+    mb_off_str = ", ".join(f"{o}u" for o in input_mb_off)
+    labels_str = ", ".join(str(lbl) for lbl in sample_labels)
+    names_lines = "\n".join(f'    "{s}",' for s in sample_names)
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define NN_WIDTH {nn.width}u\n"
+        f"#define NN_HEIGHT {nn.height}u\n"
+        f"#define NN_NUM_FRAMES {nn.num_frames}u\n"
+        f"#define NN_INPUT_SCALE {model.input_scale}u\n"
+        f"#define NN_LOGIT_OFFSET {model.logit_offset}u\n"
+        f"#define NN_NUM_SAMPLES {len(SHOWCASE_DIGITS)}u\n"
+        f"#define NN_SPS_PPS_LEN {len(sps_pps)}u\n"
+        f"#define NN_IDR_RBSP_LEN {len(idr_rbsp)}u\n"
+        f"#define NN_NET_LEN {len(nn.net_bytes)}u\n\n"
+        + _c_array("nn_sps_pps", sps_pps)
+        + "\n"
+        + f"static const uint32_t nn_input_mb_off[16] = {{ {mb_off_str} }};\n\n"
+        + _fmt_cell_coords("nn_hidden_xy", nn.hidden_coords)
+        + _fmt_cell_coords("nn_logit_xy", nn.logit_coords)
+        + "\n"
+        + "static const uint8_t nn_samples_bits[NN_NUM_SAMPLES][8] = {\n"
+        + "\n".join(sample_bit_rows)
+        + "\n};\n\n"
+        + f"static const uint8_t nn_samples_label[NN_NUM_SAMPLES] = {{ {labels_str} }};\n\n"
+        + "static const char nn_samples_name[NN_NUM_SAMPLES][16] = {\n"
+        + names_lines
+        + "\n};\n\n"
+        + _c_array("nn_idr_rbsp_lz", idr_rbsp_lz)
+        + "\n"
+        + _c_array("nn_net_lz", net_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({nn.width}x{nn.height}, {nn.num_frames}f/infer, "
+        f"20/20 showcase IDR patch bit-exact):\n"
+        f"  sps_pps={len(sps_pps)}B, idr_rbsp={len(idr_rbsp)}B (lz {len(idr_rbsp_lz)}B), "
+        f"net={len(nn.net_bytes)}B (lz {len(net_lz)}B), "
+        f"total_lz={len(sps_pps) + len(idr_rbsp_lz) + len(net_lz)}B"
+    )
+
+
+def generate_verilog_header(out_path: str, width: int = 320, height: int = 240) -> None:
+    cnt_path = os.path.join(ROOT, "examples", "verilog", "counter_7seg.v")
+    sim_path = os.path.join(ROOT, "examples", "verilog", "simon_cipher.v")
+    with open(cnt_path) as f:
+        cnt_src = f.read()
+    with open(sim_path) as f:
+        sim_src = f.read()
+
+    prog_cnt = compile_verilog_to_h264(
+        cnt_src,
+        width=width,
+        height=height,
+        visual_output_cells=make_7seg_visual_layout(width, height, "seg"),
+    )
+    prog_sim = compile_verilog_to_h264(sim_src, width=width, height=height)
+
+    assert prog_cnt.num_in_mbs == 0 and prog_sim.num_in_mbs == 0
+    assert prog_cnt.loop_frames == 32, f"Expected counter_7seg K=32, got {prog_cnt.loop_frames}"
+    assert prog_sim.loop_frames == 16, f"Expected simon_cipher K=16, got {prog_sim.loop_frames}"
+
+    cnt_init = prog_cnt.sps_pps_bytes + prog_cnt.boot_frame()
+    cnt_loop = prog_cnt.loop_bytes
+    sim_init = prog_sim.sps_pps_bytes + prog_sim.boot_frame()
+    sim_loop = prog_sim.loop_bytes
+
+    cnt_init_lz = _lz_encode(cnt_init)
+    cnt_loop_lz = _lz_encode(cnt_loop)
+    sim_init_lz = _lz_encode(sim_init)
+    sim_loop_lz = _lz_encode(sim_loop)
+
+    max_init_len = max(len(cnt_init), len(sim_init))
+    max_loop_len = max(len(cnt_loop), len(sim_loop))
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define VLOG_WIDTH {width}u\n"
+        f"#define VLOG_HEIGHT {height}u\n"
+        f"#define VLOG_MAX_INIT_LEN {max_init_len}u\n"
+        f"#define VLOG_MAX_LOOP_LEN {max_loop_len}u\n\n"
+        f"#define VLOG_CNT_LOOP_FRAMES {prog_cnt.loop_frames}u\n"
+        f"#define VLOG_CNT_INIT_LEN {len(cnt_init)}u\n"
+        f"#define VLOG_CNT_LOOP_LEN {len(cnt_loop)}u\n"
+        f"#define VLOG_CNT_GATES {prog_cnt.netlist.num_gates}u\n\n"
+        f"#define VLOG_SIM_LOOP_FRAMES {prog_sim.loop_frames}u\n"
+        f"#define VLOG_SIM_INIT_LEN {len(sim_init)}u\n"
+        f"#define VLOG_SIM_LOOP_LEN {len(sim_loop)}u\n"
+        f"#define VLOG_SIM_GATES {prog_sim.netlist.num_gates}u\n\n"
+        + _fmt_cell_coords("vlog_cnt_count_xy", prog_cnt.output_coords["count"])
+        + _fmt_cell_coords("vlog_cnt_seg_xy", prog_cnt.output_coords["seg"])
+        + _fmt_cell_coords("vlog_sim_left_xy", prog_sim.output_coords["left"])
+        + _fmt_cell_coords("vlog_sim_right_xy", prog_sim.output_coords["right"])
+        + _fmt_cell_coords("vlog_sim_key_xy", prog_sim.output_coords["round_key"])
+        + _fmt_cell_coords("vlog_sim_round_xy", prog_sim.output_coords["round"])
+        + "\n"
+        + _c_array("vlog_cnt_init_lz", cnt_init_lz)
+        + "\n"
+        + _c_array("vlog_cnt_loop_lz", cnt_loop_lz)
+        + "\n"
+        + _c_array("vlog_sim_init_lz", sim_init_lz)
+        + "\n"
+        + _c_array("vlog_sim_loop_lz", sim_loop_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}):\n"
+        f"  counter_7seg ({prog_cnt.loop_frames}f/tick, {prog_cnt.netlist.num_gates} gates): "
+        f"init={len(cnt_init)}B (lz {len(cnt_init_lz)}B), loop={len(cnt_loop)}B (lz {len(cnt_loop_lz)}B)\n"
+        f"  simon_cipher ({prog_sim.loop_frames}f/tick, {prog_sim.netlist.num_gates} gates): "
+        f"init={len(sim_init)}B (lz {len(sim_init_lz)}B), loop={len(sim_loop)}B (lz {len(sim_loop_lz)}B)\n"
+        f"  total_lz={len(cnt_init_lz) + len(cnt_loop_lz) + len(sim_init_lz) + len(sim_loop_lz)}B"
+    )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Generate LZSS-compressed C stream headers for all HDMI demos.")
     ap.add_argument("--vpu8-width", type=int, default=320)
     ap.add_argument("--vpu8-height", type=int, default=240)
     args = ap.parse_args()
-    generate_wireworld_header(os.path.join(ROOT, "pi", "firmware", "demo_wireworld_hdmi", "wireworld_stream.h"))
+
     generate_vpu8_header(
         os.path.join(ROOT, "pi", "firmware", "demo_vpu8_hdmi", "vpu8_stream.h"),
         width=args.vpu8_width,
         height=args.vpu8_height,
+    )
+    generate_wireworld_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_wireworld_hdmi", "wireworld_stream.h"),
+    )
+    generate_life_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_life_hdmi", "life_stream.h"),
+    )
+    generate_cluster_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_cluster_hdmi", "cluster_stream.h"),
+    )
+    generate_pong_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_pong_hdmi", "pong_stream.h"),
+    )
+    generate_nn_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_nn_hdmi", "nn_stream.h"),
+    )
+    generate_verilog_header(
+        os.path.join(ROOT, "pi", "firmware", "demo_verilog_hdmi", "verilog_stream.h"),
     )
 
 

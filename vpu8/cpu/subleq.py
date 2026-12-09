@@ -214,3 +214,53 @@ def make_fibonacci_program(mem_size: int = 128, count: int = 10) -> tuple[list[i
     s.data("rem", count)
     out_addr = s.reserve("out_buf", count, 0)
     return s.build(), out_addr
+
+
+def make_decrypt_program(
+    mem_size: int = 64,
+    plaintext: str = "DECODED BY H264!",
+    key_init: int = 73,
+    key_step: int = 29,
+) -> tuple[list[int], int, int]:
+    """Compile a compact in-place rolling-key additive cipher decryption SUBLEQ program.
+
+    Initializes `buf_addr..buf_addr+msg_len-1` in Frame 0 with ciphertext:
+      cipher[i] = (ord(plaintext[i]) + (key_init + i * key_step)) & 0xFF
+    Each loop iteration decrypts one byte in-place, advances the rolling key and
+    self-modifying buffer pointer, decrements remaining count, and halts when done.
+
+    Returns (image, buf_addr, msg_len).
+    """
+    msg_len = len(plaintext)
+    max_msg_len = min(127, mem_size - 24)
+    if msg_len < 1 or msg_len > max_msg_len:
+        raise ValueError(f"plaintext length {msg_len} must be in 1..{max_msg_len} for mem_size={mem_size}")
+    raw_plain = [ord(ch) for ch in plaintext]
+    if any(b < 0 or b > 255 for b in raw_plain):
+        raise ValueError("plaintext characters must have code points in 0..255")
+
+    s = SubleqBuilder(mem_size)
+    s.label("loop")
+    dec_inst = s.here()
+    s.emit_subleq("key", "buf")              # *ptr = (*ptr - key) & 0xFF (falls through regardless of sign)
+    s.emit_subleq("neg_step", "key")         # key = (key + key_step) & 0xFF
+    s.emit_subleq("neg1", dec_inst + 1)      # ptr += 1 (self-modifying)
+    s.emit_subleq("pos1", "rem", "halt")     # rem -= 1; if <= 0 halt
+    s.emit_subleq("zero", "zero", "loop")
+    s.label("halt")
+    s.emit_subleq("zero", "zero", "halt")
+
+    s.data("zero", 0)
+    s.data("pos1", 1)
+    s.data("neg1", 255)                      # -1 mod 256
+    s.data("neg_step", (-key_step) & 0xFF)   # -key_step mod 256
+    s.data("key", key_init & 0xFF)
+    s.data("rem", msg_len)
+
+    buf_addr = s.here()
+    s.label("buf")
+    for i, p_byte in enumerate(raw_plain):
+        cipher_byte = (p_byte + (key_init + i * key_step)) & 0xFF
+        s.words.append(cipher_byte)
+
+    return s.build(), buf_addr, msg_len

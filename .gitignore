@@ -15,3 +15,5 @@ tools/pi_power
 docs/audit_*.md
 docs/brief_*.md
 docs/impl_*.md
+pi/secureboot/fw-*/
+pi/secureboot/out/
