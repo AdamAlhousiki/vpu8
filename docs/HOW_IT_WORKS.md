@@ -212,6 +212,27 @@ On bare-metal Raspberry Pi Zero (no Linux, no OS, no libc, no interrupts), the A
    - `y[py * stride + px] >= 64` → bit **`1`**; `< 64` → bit **`0`**.
 4. For rotating memories (VPU-8 and RISC-V), the ARM reads the rotation counter `T` and un-rotates each word/byte/bit to its logical address for display, renders the human-readable HUD onto the back buffer of the HDMI framebuffer ([hdmi.c](file:///Users/joe/Documents/github/vpu8/pi/runtime/hdmi.c)), flips pages, and recycles `out_mbox` back to the GPU.
 
+### Save States vs. Flashing Gate Frames (Normal HDMI vs. Gate X-Ray vs. Exported `.mp4`)
+
+A natural question is: *"On the HDMI monitor, am I only seeing the finished save state—why don’t I see Frames `1..47` flashing as the logic runs?"*
+
+- **Normal HDMI mode (Clean Save States):** By default, `on_frame()` skips drawing Frames `1..K-1` (`if (sub != 0) return;`) and only updates the HDMI monitor on **Frame `0, K, 2K, 3K, ...`** (the clean end-of-tick state). We do that for two reasons:
+  1. **Readability:** Because every intermediate frame inverts pixels (`val → ~val → val`), displaying all 48 frames at full speed looks like rapid strobe flickering.
+  2. **Speed:** Skipping intermediate HUD redraws lets the hardware H.264 decoder run at maximum throughput.
+- **Gate X-Ray Mode (`[X]` in `demo_riscv_hdmi` and `demo_vpu8_hdmi`):** Press **`X`** over UART (`python3 tools/pi_play.py ...`) to stop skipping Frames `1..47`. The Pi slows down (~20–30 ms/frame) and draws **every single intermediate H.264 frame** (`SUB 01/48 → 02/48 → ... → 48/48`) live on HDMI so you can literally watch signals invert and ripple layer-by-layer through the green `NOR`/`NOT` gate scratchpad until Frame `48` latches the next state into the top rows!
+- **What `tools/export_video.py` Does (Standalone `.h264` / `.mp4` Proof Videos):**
+  - Because a video file on disk has no C `for (;;)` loop, [export_video.py](file:///Users/joe/Documents/github/vpu8/tools/export_video.py) simply unrolls the loop by writing **Frame 0 once** (`init_bytes`), followed by **`ticks` identical copies of `loop_bytes`** (`Frames 1..K`) back-to-back—doing **zero simulation** in Python.
+  - `--mp4` wraps those exact unmodified bytes with `ffmpeg -c:v copy` (zero re-encoding).
+  - When you open the `.mp4` in **QuickTime or VLC**, the player does not skip Frames `1..K-1`, so you see **every intermediate gate/neighbor frame flashing in between each clean tick** as QuickTime’s own built-in video decoder physically computes the result!
+  - `--verify` runs the exported `.h264` through `ffmpeg`, reads the pixel squares from the very last decoded frame (identical to the Pi’s logic-analyzer readout), and prints the decoded answer.
+
+### Interactive UART Keyboard Controls (`tools/pi_play.py`)
+Standard CS140E/CS240LX `my-install` is **one-way** (`Pi → Mac` output only) and never forwards your Mac keyboard to the Pi’s UART RX pin. Use **[tools/pi_play.py](file:///Users/joe/Documents/github/vpu8/tools/pi_play.py)** to flash any `.bin` and immediately open a live raw-mode bidirectional UART keyboard bridge (no Enter key needed; `Ctrl-C` or `Ctrl-]` to quit):
+
+```bash
+python3 tools/pi_play.py pi/firmware/demo_riscv_hdmi/main.bin
+```
+
 ---
 
 ## 6. The 3 Operating Models Across All 8 Demos
