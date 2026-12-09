@@ -407,6 +407,24 @@ def cmd_apple_vs_ffmpeg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maybe_flash_pi(fd: int, flash_bin: str | None, warmup_s: float, echo: bool) -> None:
+    """Optionally upload demo_riscv_hdmi/main.bin over `fd` and wait for it to boot."""
+    if not flash_bin:
+        return
+    from tools.pi_play import simple_boot_flash
+
+    simple_boot_flash(fd, flash_bin)
+    _serial_read_lines_until(
+        fd,
+        lambda s: "RV32: started program" in s,
+        timeout=15.0,
+        echo=echo,
+    )
+    if warmup_s > 0:
+        print(f"  Letting Pi Zero VideoCore IV run for {warmup_s:.1f}s before checkpointing...")
+        time.sleep(warmup_s)
+
+
 def cmd_pi_to_apple(args: argparse.Namespace) -> int:
     tty_dev = args.tty or find_tty()
     nl = build_rv32_netlist(32)
@@ -416,6 +434,7 @@ def cmd_pi_to_apple(args: argparse.Namespace) -> int:
     print(f"[PI -> APPLE] Connecting to Raspberry Pi Zero on {tty_dev} ({args.baud} baud)...")
     fd = _open_serial(tty_dev, baud=args.baud)
     try:
+        _maybe_flash_pi(fd, args.flash, args.warmup_s if args.select_prog is None else 0.2, args.verbose)
         if args.select_prog is not None:
             _serial_write_all(fd, str(args.select_prog).encode("ascii"))
             time.sleep(args.warmup_s)
@@ -466,6 +485,7 @@ def cmd_roundtrip(args: argparse.Namespace) -> int:
     )
     fd = _open_serial(tty_dev, baud=args.baud)
     try:
+        _maybe_flash_pi(fd, args.flash, args.warmup_s if args.select_prog is None else 0.2, args.verbose)
         if args.select_prog is not None:
             _serial_write_all(fd, str(args.select_prog).encode("ascii"))
             time.sleep(args.warmup_s)
@@ -531,8 +551,9 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--ticks", type=int, default=2500, help="Ticks to run on Apple Silicon in pi-to-apple mode")
     ap.add_argument("--apple-ticks", type=int, default=1000, help="Ticks to advance on Apple Silicon in roundtrip mode")
+    ap.add_argument("--flash", default=None, help="Optional: upload demo_riscv_hdmi/main.bin via simple_boot first")
     ap.add_argument("--select-prog", type=int, choices=[1, 2, 3], default=None, help="Optional: send 1/2/3 to Pi first")
-    ap.add_argument("--warmup-s", type=float, default=1.0, help="Seconds to wait after --select-prog")
+    ap.add_argument("--warmup-s", type=float, default=2.0, help="Seconds to let Pi Zero run before checkpointing")
     ap.add_argument("--verbose", action="store_true", help="Echo Pi Zero UART lines")
     args = ap.parse_args()
 
