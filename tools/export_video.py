@@ -22,6 +22,14 @@ from vpu8.cpu import (
     make_decrypt_program,
     make_mini_fib_program,
 )
+from vpu8.doom import (
+    DEFAULT_NUM_COLS,
+    compile_doom_to_h264,
+    doom_step_ref,
+    make_initial_state,
+    render_ascii_3d,
+    unpack_doom_frame,
+)
 from vpu8.h264 import encode_pps_nal, encode_sps_nal
 from vpu8.life import LIFE_ALIVE, build_life_program, life_step_ref, make_hdmi_life_world
 from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
@@ -58,6 +66,7 @@ DEFAULT_TICKS: dict[str, int] = {
     "riscv-decrypt": 4500,
     "riscv-fib": 3900,
     "riscv-primes": 4000,
+    "doom": 96,
 }
 
 
@@ -223,6 +232,7 @@ def main() -> None:
             "riscv-decrypt",
             "riscv-fib",
             "riscv-primes",
+            "doom",
         ],
         help="Silicon demo to compile and export.",
     )
@@ -652,6 +662,79 @@ def main() -> None:
                 f"ref_check={'PASS' if ok else 'MISMATCH'}"
             )
             if not ok:
+                raise SystemExit(1)
+
+    elif args.demo == "doom":
+        num_cols = DEFAULT_NUM_COLS
+        prog = compile_doom_to_h264(num_cols=num_cols, width=480, height=320)
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        # Scripted first-person dungeon walkthrough (16 ticks = 1 complete 3D frame):
+        #   Frame 0: walk forward down the entry corridor
+        #   Frame 1: walk forward & turn right toward the cyan pillar and emerald portal
+        #   Frame 2: turn right & fire the plasma blaster
+        #   Frame 3: walk forward & fire plasma blaster (pillar + portal + crimson walls framed)
+        #   Frame 4: continue walking forward down the hallway
+        #   Frame 5: walk forward, turn right & fire plasma blaster
+        frame_script: list[dict[str, int]] = [
+            {"in_fwd": 1},
+            {"in_fwd": 1, "in_right": 1},
+            {"in_right": 1, "in_fire": 1},
+            {"in_fwd": 1, "in_fire": 1},
+            {"in_fwd": 1},
+            {"in_fwd": 1, "in_right": 1, "in_fire": 1},
+        ]
+        ref_state = make_initial_state(num_cols=num_cols)
+        inputs_per_tick: list[dict[str, int]] = []
+        for t in range(ticks):
+            frame_idx = t // 16
+            step_inp = frame_script[frame_idx % len(frame_script)]
+            inp = {
+                "in_fwd": step_inp.get("in_fwd", 0),
+                "in_back": step_inp.get("in_back", 0),
+                "in_left": step_inp.get("in_left", 0),
+                "in_right": step_inp.get("in_right", 0),
+                "in_fire": step_inp.get("in_fire", 0),
+                "in_rst": step_inp.get("in_rst", 0),
+            }
+            inputs_per_tick.append(inp)
+            ref_state = doom_step_ref(ref_state, inp, num_cols=num_cols)
+
+        raw_stream = prog.full_stream(ticks, inputs_per_tick=inputs_per_tick)
+        total_frames = 1 + ticks * loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            out = prog.read_outputs_from_y(y)
+            dec = unpack_doom_frame(out, num_cols=num_cols)
+            ref = unpack_doom_frame(ref_state, num_cols=num_cols)
+            exact = (
+                out["step"] == ref_state["step"]
+                and dec["px"] == ref["px"]
+                and dec["py"] == ref["py"]
+                and dec["ang"] == ref["ang"]
+                and dec["fire_anim"] == ref["fire_anim"]
+                and dec["dist"] == ref["dist"]
+                and dec["mat"] == ref["mat"]
+                and dec["shade"] == ref["shade"]
+            )
+            ang_deg = dec["ang"] * 360.0 / 64.0
+            print(
+                f"[verify] doom @ tick {ticks} ({ticks // 16} 3D frames, step={dec['step']}): "
+                f"pos=({dec['px'] / 16.0:.2f},{dec['py'] / 16.0:.2f}) "
+                f"ang={dec['ang']} ({ang_deg:.1f}deg) fire={dec['fire_anim']} | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            print(
+                render_ascii_3d(
+                    dec["dist"],
+                    dec["mat"],
+                    dec["shade"],
+                    height=14,
+                    fire_anim=dec["fire_anim"],
+                )
+            )
+            if not exact:
+                print(f"  expected={ref}\n  got     ={dec}")
                 raise SystemExit(1)
 
     else:

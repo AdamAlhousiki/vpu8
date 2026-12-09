@@ -3,6 +3,7 @@
 **VPU-8** turns the Raspberry Pi Zero's fixed-function **VideoCore IV H.264 video decoder (`ril.video_decode`)** into a programmable computing fabric with live `640×480` bare-metal HDMI dashboards.
 
 It includes:
+- **H.264 DOOM — A Playable 24-Column Parallel 3D Raycaster** (`vpu8/doom/`, [examples/verilog/doom_raycaster.v](examples/verilog/doom_raycaster.v)) with fish-eye-free perspective rays, 3 wall materials, N/S vs. E/W 3D shading, wall-sliding collision, plasma blaster muzzle flash, and live `I_PCM` `W/A/S/D` controls
 - A **32-bit RISC-V (`RV32E`) Processor (`H264-RV32`)** (`vpu8/riscv/`, [examples/verilog/riscv_rv32e.v](examples/verilog/riscv_rv32e.v)) executing standard 32-bit RISC-V machine code (`LUI`, `AUIPC`, `JAL`/`JALR`, all 6 branches, `LW`/`SW`, ALU, shifts, `SLT`/`SLTU`, `EBREAK`) inside a `640×480` H.264 video bitstream
 - A **Verilog → H.264 Silicon Compiler** (`vpu8/verilog/`, plus Yosys JSON import) that synthesizes real `.v` hardware designs into H.264 bitstreams
 - **Playable Pong** compiled straight from Verilog ([examples/verilog/pong.v](examples/verilog/pong.v)) with live controller input injected via `I_PCM` macroblocks
@@ -33,11 +34,21 @@ Connect mini-HDMI to a monitor and flash any standalone binary.
 
 > **Interactive Keyboard Controls (IMPORTANT):** Standard `my-install` is **one-way** (Pi → Mac output only) and does not forward your keyboard to the Pi’s UART. Use **[tools/pi_play.py](tools/pi_play.py)** to flash **and** open a live bidirectional raw-mode UART terminal (no Enter key needed; `Ctrl-C` to exit):
 > ```bash
-> python3 tools/pi_play.py pi/firmware/demo_pong_hdmi/main.bin   # Flash + play immediately!
+> python3 tools/pi_play.py pi/firmware/demo_doom_hdmi/main.bin   # Playable 3D H.264 DOOM!
+> python3 tools/pi_play.py pi/firmware/demo_pong_hdmi/main.bin   # Playable Verilog Pong!
 > python3 tools/pi_play.py                                       # Or attach to an already-running Pi (after Ctrl-C'ing my-install)
 > ```
 
-### 1. 32-Bit RISC-V (`RV32E`) Silicon Debugger (`demo_riscv_hdmi` — `152 KB`)
+### 1. Playable 3D Raycaster — "H.264 DOOM" (`demo_doom_hdmi` — `148 KB`)
+```bash
+python3 tools/pi_play.py pi/firmware/demo_doom_hdmi/main.bin
+```
+A **24-column parallel hardware 3D raycaster** (`480×320`, `8,123` `NOT`/`NOR` gates, `749` flip-flops, `32` H.264 B-frames/step, `16` steps = complete 3D view) with live `W/A/S/D/Fire/Reset` injected via 2 trailing `I_PCM` macroblocks in Frame 1:
+- **3D First-Person Viewport:** Textured & directionally shaded Crimson Brick walls, Cyan Cyber-Steel pillars, and a Glowing Emerald Exit Portal, ceiling/floor gradients, center crosshair, and a bobbing first-person plasma blaster with H.264-driven muzzle flash.
+- **2D Minimap + Raw H.264 Silicon:** Live 8×8 dungeon map showing all 24 real-time H.264 raycast beams hitting walls alongside the live decoded H.264 gate frame.
+- **UART Controls:** Boots into a smooth continuous dungeon **Auto-Tour**; press **`W`/`S`** (walk), **`A`/`D`** (turn), or **`F`/`SPACE`** (fire plasma) at any time for instant human takeover! **`T`** toggle Auto-Tour, **`X`** Ray-March X-Ray Mode (watch all 24 rays march step-by-step on the minimap), **`R`** hardware reset.
+
+### 2. 32-Bit RISC-V (`RV32E`) Silicon Debugger (`demo_riscv_hdmi` — `152 KB`)
 ```bash
 my-install pi/firmware/demo_riscv_hdmi/main.bin
 ```
@@ -49,7 +60,7 @@ A **SERV-inspired resonant bit-serial 32-bit RISC-V (`RV32E`) processor** (`1,59
   - **`[3]` 32-Bit Primes** — Trial-division prime generator finding `[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]`.
 - **UART Controls:** `[1]`/`[2]`/`[3]` switch RISC-V program, `[X]` Gate X-Ray Mode, `[SPACE]` pause, `[S]` step, `[R]` reset.
 
-### 2. Playable Pong in H.264 Silicon (`demo_pong_hdmi` — `54 KB`)
+### 3. Playable Pong in H.264 Silicon (`demo_pong_hdmi` — `54 KB`)
 ```bash
 my-install pi/firmware/demo_pong_hdmi/main.bin
 ```
@@ -58,7 +69,7 @@ A complete Pong console compiled directly from **[examples/verilog/pong.v](examp
 - **Bottom Panel:** Live raw `320×240` H.264 gate silicon view.
 - **UART Controls:** Boots into a live rally; press **`W`/`S`** at any time to take over Player 1! **`I`/`K`** Player 2, **`A`** toggle built-in H.264 Verilog AI opponent, **`D`** toggle P1 auto-demo, **`R`** reset, **`SPACE`** pause.
 
-### 3. H.264 Video-Codec NPU — Handwritten Digit Classifier (`demo_nn_hdmi` — `53 KB`)
+### 4. H.264 Video-Codec NPU — Handwritten Digit Classifier (`demo_nn_hdmi` — `53 KB`)
 ```bash
 my-install pi/firmware/demo_nn_hdmi/main.bin
 ```
@@ -66,7 +77,7 @@ A trained quantized 2-layer MLP (**`64 → 16 ReLU → 10`**, `100%` on 20 showc
 - Shows the `8×8` handwritten input digit, Layer-1 hidden ReLU activation bars (from H.264 Frame 6), Layer-2 `0..9` confidence meters (from H.264 Frame 12), giant predicted digit + live accuracy, and a live raw Frame 16 silicon minimap.
 - **UART Controls:** Auto-cycles through all 20 clean + noisy handwritten digits; **`0..9`** pick digit, **`N`** next sample, **`SPACE`** toggle auto-cycle, **`R`** reset stats.
 
-### 4. Verilog → H.264 Silicon Showcase (`demo_verilog_hdmi` — `54 KB`)
+### 5. Verilog → H.264 Silicon Showcase (`demo_verilog_hdmi` — `54 KB`)
 ```bash
 my-install pi/firmware/demo_verilog_hdmi/main.bin
 ```
@@ -75,7 +86,7 @@ Runs two real `.v` hardware designs compiled straight to H.264 silicon (`320×24
 - **`[2]` [simon_cipher.v](examples/verilog/simon_cipher.v)** (`223` gates, `16` frames/tick): 16-bit Simon-style Feistel block cipher executing 1 full cryptographic round per H.264 tick, with live binary LED bars and rolling hex state history.
 - **UART Controls:** `[1]`/`[2]` switch Verilog circuit, `[SPACE]` pause, `[S]` step, `[R]` reset.
 
-### 5. VPU-8 Interactive Silicon Debugger (`demo_vpu8_hdmi` — `77 KB`)
+### 6. VPU-8 Interactive Silicon Debugger (`demo_vpu8_hdmi` — `77 KB`)
 ```bash
 my-install pi/firmware/demo_vpu8_hdmi/main.bin
 ```
@@ -86,19 +97,19 @@ Split-screen `640×480` debugger for an 8-bit **SUBLEQ** processor (`320×240`, 
   - **`[3]` Counter** — Counts `0 → 42` with a progress bar.
 - **UART Controls:** `[1]`/`[2]`/`[3]` switch program, **`[X]` Gate X-Ray Mode** (slows down to animate all 48 intermediate B-frames rippling through the gate layers), `[SPACE]` pause, `[S]` step, `[R]` reset.
 
-### 6. 4-Core Parallel VPU-8 SIMD Cluster (`demo_cluster_hdmi` — `95 KB`)
+### 7. 4-Core Parallel VPU-8 SIMD Cluster (`demo_cluster_hdmi` — `95 KB`)
 ```bash
 my-install pi/firmware/demo_cluster_hdmi/main.bin
 ```
 Tiles **4 independent VPU-8 CPUs** into a single `640×480` H.264 stream (`48` frames/tick) executing 4 different programs simultaneously in lockstep (**Core 0:** `"CORE0: H264!"`, **Core 1:** Fibonacci, **Core 2:** `"CORE2: SIMD!"`, **Core 3:** Counter `0→99`).
 
-### 7. Conway's Game of Life GPU (`demo_life_hdmi` — `36 KB`)
+### 8. Conway's Game of Life GPU (`demo_life_hdmi` — `36 KB`)
 ```bash
 my-install pi/firmware/demo_life_hdmi/main.bin
 ```
 An `80×48` world (`320×192`, crisp 2× scaled on HDMI) running a **Gosper Glider Gun** + **Pulsar** in a **16-frame static H.264 loop** (`[SPACE]` pause, `[S]` step, `[R]` reset).
 
-### 8. Wireworld Logic Showcase GPU (`demo_wireworld_hdmi` — `36 KB`)
+### 9. Wireworld Logic Showcase GPU (`demo_wireworld_hdmi` — `36 KB`)
 ```bash
 my-install pi/firmware/demo_wireworld_hdmi/main.bin
 ```
@@ -132,6 +143,9 @@ See [examples/verilog/counter_7seg.v](examples/verilog/counter_7seg.v), [example
 Every demo exports as a 100% standard `.h264` or `.mp4` video file—play it on your Mac/PC with zero Raspberry Pi or C code running to prove the computation lives inside standard H.264 decoding:
 
 ```bash
+# Playable 3D Raycaster ("H.264 DOOM" — 3D dungeon walkthrough + plasma fire!)
+python3 tools/export_video.py --demo doom --ticks 96 --out doom.h264 --mp4 doom.mp4 --verify
+
 # 32-Bit RISC-V (RV32E) executing real RISC-V machine code inside QuickTime / VLC / FFmpeg!
 python3 tools/export_video.py --demo riscv-decrypt --ticks 4500 --out rv32_decrypt.h264 --mp4 rv32_decrypt.mp4 --verify
 python3 tools/export_video.py --demo riscv-fib --ticks 3900 --out rv32_fib.h264 --mp4 rv32_fib.mp4 --verify
@@ -164,8 +178,9 @@ python3 tools/export_video.py --demo vpu8-cluster --ticks 600 --out cluster.h264
 ## Repository Layout
 
 - `docs/HOW_IT_WORKS.md` — Ground-up, zero-jargon visual guide to the entire project.
-- `examples/verilog/` — Real synthesizable Verilog hardware designs (`counter_7seg.v`, `simon_cipher.v`, `pong.v`, `riscv_rv32e.v`).
+- `examples/verilog/` — Real synthesizable Verilog hardware designs (`counter_7seg.v`, `simon_cipher.v`, `pong.v`, `riscv_rv32e.v`, `doom_raycaster.v`).
 - `vpu8/h264/` — Main Profile CAVLC Annex-B H.264 bitstream compiler (`I_PCM`, `P_L0_16x16`, `B_L0`/`B_L1`/`B_Bi_16x16`, `B_8x8`, `PredWeightTable`) and spec-exact Python reference decoder (`RefH264Decoder`).
+- `vpu8/doom/` — 24-column parallel 3D dungeon raycaster (`map.py`, `core.py`: fish-eye-free rays, 3 wall materials, N/S vs. E/W shading, wall-sliding collision, live `I_PCM` WASD + Fire).
 - `vpu8/riscv/` — Spec-exact 32-bit RISC-V `RV32E` assembler, disassembler, emulator, and demo programs (`isa.py`) + resonant bit-serial `640×480` H.264 silicon core compiler (`core.py`).
 - `vpu8/verilog/` — Zero-dependency Verilog RTL → `NOT`/`NOR` gate compiler (`parser.py`, `netlist.py`), Yosys JSON importer (`yosys.py`), and 2-frame DPB H.264 compiler with live `I_PCM` input injection (`compiler.py`).
 - `vpu8/nn/` — Quantized ternary `64→16→10` handwritten digit dataset (`dataset.py`), trainer (`train.py`), pre-trained weights (`weights.py`), and 16-frame native H.264 NPU compiler (`compiler.py`).
@@ -174,9 +189,9 @@ python3 tools/export_video.py --demo vpu8-cluster --ticks 600 --out cluster.h264
 - `vpu8/wireworld/` — 4-state Wireworld H.264 compiler (`engine.py`, 48-frame loop) and circuits (`circuits.py`).
 - `vpu8/runtime/` — Bare-metal Pi Zero host runner (`pi.py`, LZSS stream compression + `pty` UART capture) and CP2102N power-cycle helper (`power.py`).
 - `pi/runtime/` — Bare-metal ARMv6 (`libpi`) VCHIQ + MMAL driver, H.264 decode engine (`h264_engine.{c,h}`), LZSS decoder (`lz.h`), and double-buffered 32-bpp HDMI framebuffer + 8×8 font/HUD library (`hdmi.{c,h}`).
-- `pi/firmware/` — 8 standalone HDMI demos (`demo_riscv_hdmi`, `demo_pong_hdmi`, `demo_nn_hdmi`, `demo_verilog_hdmi`, `demo_vpu8_hdmi`, `demo_cluster_hdmi`, `demo_life_hdmi`, `demo_wireworld_hdmi`) + `probe_vchiq`.
-- `tools/` — Embedded firmware header generator (`gen_hdmi_demos.py`), standalone `.h264`/`.mp4` exporter (`export_video.py`), and `pi_power.c`.
-- `tests/` — Host C ABI & UBSan models (`mailbox_model.c`, `runtime_model.c`, `hdmi_model.c`, `check_wire_abi.py`), offline H.264 verification suites (`test_h264_gates.py`, `test_subleq_cpu.py`, `test_cluster.py`, `test_life.py`, `test_wireworld.py`, `test_verilog.py`, `test_nn.py`, `test_riscv.py`), and real Pi Zero hardware tests (`test_hw.py`).
+- `pi/firmware/` — 9 standalone HDMI demos (`demo_doom_hdmi`, `demo_riscv_hdmi`, `demo_pong_hdmi`, `demo_nn_hdmi`, `demo_verilog_hdmi`, `demo_vpu8_hdmi`, `demo_cluster_hdmi`, `demo_life_hdmi`, `demo_wireworld_hdmi`) + `probe_vchiq`.
+- `tools/` — Embedded firmware header generator (`gen_hdmi_demos.py`), standalone `.h264`/`.mp4` exporter (`export_video.py`), interactive bidirectional UART flasher/console (`pi_play.py`), and `pi_power.c`.
+- `tests/` — Host C ABI & UBSan models (`mailbox_model.c`, `runtime_model.c`, `hdmi_model.c`, `check_wire_abi.py`), offline H.264 verification suites (`test_h264_gates.py`, `test_subleq_cpu.py`, `test_cluster.py`, `test_life.py`, `test_wireworld.py`, `test_verilog.py`, `test_nn.py`, `test_riscv.py`, `test_doom.py`), and real Pi Zero hardware tests (`test_hw.py`).
 
 ---
 
@@ -191,7 +206,7 @@ python3 tools/gen_hdmi_demos.py
 ```bash
 make -C tests
 make -C pi/runtime RUN=0
-for d in probe_vchiq demo_riscv_hdmi demo_pong_hdmi demo_nn_hdmi demo_verilog_hdmi demo_vpu8_hdmi demo_cluster_hdmi demo_life_hdmi demo_wireworld_hdmi; do
+for d in probe_vchiq demo_doom_hdmi demo_riscv_hdmi demo_pong_hdmi demo_nn_hdmi demo_verilog_hdmi demo_vpu8_hdmi demo_cluster_hdmi demo_life_hdmi demo_wireworld_hdmi; do
     make -C pi/firmware/$d RUN=0
 done
 ```
@@ -201,7 +216,8 @@ done
 python3 -m unittest tests/test_nn.py -v
 python3 tests/test_verilog.py
 python3 tests/test_riscv.py
-.venv/bin/python -m pytest tests/test_h264_gates.py tests/test_wireworld.py tests/test_life.py tests/test_subleq_cpu.py tests/test_cluster.py tests/test_verilog.py tests/test_nn.py tests/test_riscv.py -v
+python3 tests/test_doom.py
+.venv/bin/python -m pytest tests/test_h264_gates.py tests/test_wireworld.py tests/test_life.py tests/test_subleq_cpu.py tests/test_cluster.py tests/test_verilog.py tests/test_nn.py tests/test_riscv.py tests/test_doom.py -v
 ```
 
 ### Raspberry Pi Zero W Hardware Suite

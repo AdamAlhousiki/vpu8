@@ -368,12 +368,24 @@ Below is how every machine in this repo works, ordered from the simplest H.264 t
   3. **`[3]` 32-Bit Trial-Division Primes:** Discovers `[2, 3, 5, 7, 11, 13, 17, 19, 23, 29]` (`1,291,296` H.264 frames).
 - **On HDMI:** Live built-in C 32-bit RISC-V disassembler (`PC`, `IR`, mnemonics), all 16 × 32-bit hex registers (`x0..x15`), 32-word un-rotated RAM dump, live output banner, raw `640×480` silicon view, and Gate X-Ray mode.
 
+### Level 7: Playable Parallel 3D Raycaster — "H.264 DOOM" (`vpu8/doom/`, `demo_doom_hdmi`)
+*Files: [vpu8/doom/map.py](file:///Users/joe/Documents/github/vpu8/vpu8/doom/map.py), [vpu8/doom/core.py](file:///Users/joe/Documents/github/vpu8/vpu8/doom/core.py), [examples/verilog/doom_raycaster.v](file:///Users/joe/Documents/github/vpu8/examples/verilog/doom_raycaster.v), [demo_doom_hdmi](file:///Users/joe/Documents/github/vpu8/pi/firmware/demo_doom_hdmi/main.c)*
+
+**Key idea:** Instead of casting 3D rays one-by-one on a serial CPU, exploit H.264’s massive spatial parallelism to **march all 24 3D screen columns simultaneously in lockstep inside one video frame**!
+
+- **Operating Model:** Live Interactive Loop (Model B) — `Frame 0` loads the dungeon spawn `(1.5, 1.5, 22.5°)`; every tick, the ARM patches your 6 live `W/A/S/D/Fire/Reset` bits into 2 trailing `I_PCM` macroblocks of `Frame 1` and feeds the static `Frames 2..32`.
+- **Inside the `8,123` `NOT`/`NOR` Gates (`480×320`, `749` flip-flops, `32` B-frames/step):**
+  - **On `step == 0`:** Reads live `W/A/S/D/Fire/Reset`, turns `ang` (`6`-bit, 64 compass directions), updates fixed-point `Q3.4` player position `(px, py)` with **separate X/Y + 45°-corner-safe wall-sliding collision**, steps the `fire_anim` muzzle-flash counter, and launches **24 parallel rays** with fish-eye-free camera-plane step vectors (sharing 90° `cos`/`sin` rotational symmetry across all 24 columns in one 706-gate Shannon LUT!).
+  - **On `step == 1..15`:** All 24 rays simultaneously advance `(rx[c], ry[c]) += (dx[c], dy[c])` via lean 58-gate pure-NOR adders while probing the 8×8 3-material dungeon (`1`=Crimson Brick, `2`=Cyan Tech Pillar, `3`=Glowing Emerald Portal) and recording exact N/S vs. E/W directional shading (`rx[4] ^ prev_tx0`) on first wall hit.
+  - **On `step == 15`:** Double-buffers all 24 columns’ `(out_dist, out_mat, out_shade)` + player pose so the 3D display is always flicker-free (and pressing **`[X]`** enables Ray-March X-Ray Mode to watch all 24 rays march outward step-by-step on the 2D minimap!).
+
 ---
 
-## 8. Master Comparison Table of All 8 Demos
+## 8. Master Comparison Table of All 9 Demos
 
 | Demo Binary (`pi/firmware/*/main.bin`) | Level | Operating Model | Frame Size | DPB Slots | Frames / Tick | H.264 Math Used | What Lives in GPU DPB |
 | :--- | :---: | :--- | :---: | :---: | :---: | :--- | :--- |
+| `demo_doom_hdmi` (`148 KB`) | 7 | **Live `I_PCM` Input** | `480×320` | 2 | 32 (16 steps/3D) | Pure `NOT`/`NOR` + 2 `I_PCM` MBs | Player pose, 24 parallel rays, double-buffered 3D columns (`8,123` gates) |
 | `demo_life_hdmi` (`36 KB`) | 1 | Autonomous Loop | `320×192` | 4 | 16 | Native `A+B` & clamp | Full `80×48` Life grid + 3 temp planes |
 | `demo_wireworld_hdmi` (`36 KB`) | 1 | Autonomous Loop | `256×128` | 4 | 48 | Native `A+B` & clamp | Full `64×32` Wireworld circuit + 3 temp planes |
 | `demo_nn_hdmi` (`53 KB`) | 2 | Stateless One-Shot | `320×240` | 4 | 16 / digit | Native `A+B`, `>>3`, `ReLU(P-N)` | `8×8` digit, 16 hidden neurons, 10 logits |

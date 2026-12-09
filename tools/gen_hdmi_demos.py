@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate LZSS-compressed C stream headers for all 8 standalone HDMI silicon demos."""
+"""Generate LZSS-compressed C stream headers for all 9 standalone HDMI silicon demos."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,7 @@ from vpu8.cpu import (
     make_decrypt_program,
     make_mini_fib_program,
 )
+from vpu8.doom import DEFAULT_NUM_COLS, DUNGEON_MAP, compile_doom_to_h264
 from vpu8.h264 import (
     ebsp_to_rbsp,
     encode_idr_ipcm_frame,
@@ -337,6 +338,27 @@ def _fmt_cell_coords(name: str, coords: list[tuple[int, int]], cell: int = 8) ->
     half = cell // 2
     pairs = ", ".join(f"{{{gx * cell + half}, {gy * cell + half}}}" for gx, gy in coords)
     return f"static const uint16_t {name}[{len(coords)}][2] = {{ {pairs} }};\n"
+
+
+def _fmt_col_cell_coords(
+    name: str,
+    coords: list[tuple[int, int]],
+    num_cols: int,
+    bits_per_col: int,
+    cell: int = 8,
+) -> str:
+    assert len(coords) == num_cols * bits_per_col
+    half = cell // 2
+    rows: list[str] = []
+    for c in range(num_cols):
+        sl = coords[c * bits_per_col : (c + 1) * bits_per_col]
+        pairs = ", ".join(f"{{{gx * cell + half}, {gy * cell + half}}}" for gx, gy in sl)
+        rows.append(f"    {{ {pairs} }},")
+    return (
+        f"static const uint16_t {name}[{num_cols}][{bits_per_col}][2] = {{\n"
+        + "\n".join(rows)
+        + "\n};\n"
+    )
 
 
 def generate_pong_header(out_path: str, width: int = 320, height: int = 240) -> None:
@@ -803,15 +825,182 @@ def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) ->
     )
 
 
+def generate_doom_header(
+    out_path: str,
+    num_cols: int = DEFAULT_NUM_COLS,
+    width: int = 480,
+    height: int = 320,
+) -> None:
+    prog = compile_doom_to_h264(num_cols=num_cols, width=width, height=height)
+    tpl = prog.export_c_patch_template()
+
+    assert num_cols == 24, f"Expected DOOM num_cols=24, got {num_cols}"
+    assert prog.loop_frames == 32, f"Expected DOOM loop_frames=32, got {prog.loop_frames}"
+    assert prog.num_in_mbs == 2, f"Expected DOOM num_in_mbs=2, got {prog.num_in_mbs}"
+    assert tpl["nal_header"] == 0x41, f"Unexpected nal_header: {tpl['nal_header']:#x}"
+    assert tpl["inter_ipcm_header"] == b"\x83\x10", f"Unexpected inter_ipcm_header: {tpl['inter_ipcm_header']!r}"
+    assert tpl["rbsp_trailer"] == b"\x80", f"Unexpected rbsp_trailer: {tpl['rbsp_trailer']!r}"
+
+    input_order = ["in_fwd", "in_back", "in_left", "in_right", "in_fire", "in_rst"]
+    in_map: list[tuple[int, int]] = []
+    for name in input_order:
+        pins = tpl["input_signals"][name]
+        assert len(pins) == 1, f"Expected 1-bit input {name}, got {pins}"
+        pin_idx = pins[0]
+        mb_off = pin_idx // 4
+        quad = pin_idx % 4
+        assert mb_off in (0, 1) and quad in (0, 1, 2, 3)
+        in_map.append((mb_off, quad))
+
+    f1_prefix = tpl["frame1_rbsp_prefix"]
+    assert len(f1_prefix) > 0
+
+    # Exhaustively verify C Frame-1 live-input RBSP patcher matches encode_frame1_for_inputs BIT-FOR-BIT
+    # for all 2^6 = 64 controller input combinations!
+    chroma_128 = bytes([128]) * 128
+    for mask in range(1 << len(input_order)):
+        inp_dict = {name: (mask >> i) & 1 for i, name in enumerate(input_order)}
+        ref_f1 = prog.encode_frame1_for_inputs(inp_dict)
+
+        mb_quads = [[0x00, 0x00, 0x00, 0x00] for _ in range(prog.num_in_mbs)]
+        for i, (mb_off, quad) in enumerate(in_map):
+            if (mask >> i) & 1:
+                mb_quads[mb_off][quad] = 0x7F
+
+        rbsp = bytearray(f1_prefix)
+        for mb_i in range(prog.num_in_mbs):
+            if mb_i > 0:
+                rbsp.append(0x83)
+                rbsp.append(0x10)
+            q0, q1, q2, q3 = mb_quads[mb_i]
+            top_row = bytes([q0]) * 8 + bytes([q1]) * 8
+            bot_row = bytes([q2]) * 8 + bytes([q3]) * 8
+            rbsp.extend(top_row * 8)
+            rbsp.extend(bot_row * 8)
+            rbsp.extend(chroma_128)
+        rbsp.append(0x80)
+
+        patched_f1 = b"\x00\x00\x00\x01" + rbsp_to_ebsp(bytes([0x41]) + bytes(rbsp))
+        assert patched_f1 == ref_f1, f"DOOM Frame-1 patch mismatch for mask=0x{mask:02x}"
+
+    # Verify registered outputs share state_coords (zero duplicate output cells)
+    for sig in ("out_dist", "out_mat", "out_shade", "out_px", "out_py", "out_ang", "fire_anim", "step"):
+        expected = [prog.state_coords[s] for s in prog.netlist.state_signals[sig]]
+        assert prog.output_coords[sig] == expected, f"Output {sig} coords mismatch state_coords"
+
+    def state_xy(sig: str) -> list[tuple[int, int]]:
+        return [prog.state_coords[s] for s in prog.netlist.state_signals[sig]]
+
+    px_coords = state_xy("px")
+    py_coords = state_xy("py")
+    ang_coords = state_xy("ang")
+    step_coords = state_xy("step")
+    fire_coords = state_xy("fire_anim")
+    out_px_coords = prog.output_coords["out_px"]
+    out_py_coords = prog.output_coords["out_py"]
+    out_ang_coords = prog.output_coords["out_ang"]
+    out_dist_coords = prog.output_coords["out_dist"]
+    out_mat_coords = prog.output_coords["out_mat"]
+    out_shade_coords = prog.output_coords["out_shade"]
+    rx_coords = state_xy("rx")
+    ry_coords = state_xy("ry")
+
+    assert len(px_coords) == 7 and len(py_coords) == 7 and len(ang_coords) == 6
+    assert len(step_coords) == 4 and len(fire_coords) == 2
+    assert len(out_px_coords) == 7 and len(out_py_coords) == 7 and len(out_ang_coords) == 6
+    assert len(out_dist_coords) == num_cols * 4
+    assert len(out_mat_coords) == num_cols * 2
+    assert len(out_shade_coords) == num_cols
+    assert len(rx_coords) == num_cols * 7 and len(ry_coords) == num_cols * 7
+
+    all_fixed_y = [gy for _, gy in prog.state_coords.values()] + [
+        gy for coords in prog.output_coords.values() for _, gy in coords
+    ]
+    state_rows_px = (max(all_fixed_y) + 1) * 8
+
+    init_bytes = tpl["sps_pps_bytes"] + tpl["boot_frame_bytes"]
+    tail_bytes = tpl["frames_2_to_K_bytes"]
+
+    init_lz = _lz_encode(init_bytes)
+    f1_prefix_lz = _lz_encode(f1_prefix)
+    tail_lz = _lz_encode(tail_bytes)
+
+    in_map_str = ", ".join(f"{{{m}, {q}}}" for m, q in in_map)
+    map_rows = "\n".join(
+        "    { " + ", ".join(str(v) for v in row) + " },"
+        for row in DUNGEON_MAP
+    )
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define DOOM_WIDTH {width}u\n"
+        f"#define DOOM_HEIGHT {height}u\n"
+        f"#define DOOM_NUM_COLS {num_cols}u\n"
+        "#define DOOM_RAY_STEPS 16u\n"
+        f"#define DOOM_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define DOOM_NUM_IN_MBS {prog.num_in_mbs}u\n"
+        f"#define DOOM_INIT_LEN {len(init_bytes)}u\n"
+        f"#define DOOM_F1_PREFIX_LEN {len(f1_prefix)}u\n"
+        f"#define DOOM_TAIL_LEN {len(tail_bytes)}u\n"
+        "#define DOOM_F1_NAL_HDR 0x41u\n"
+        "#define DOOM_INTER_MB_0 0x83u\n"
+        "#define DOOM_INTER_MB_1 0x10u\n"
+        f"#define DOOM_STATE_ROWS_PX {state_rows_px}u\n\n"
+        "/* Input pin order: 0=in_fwd, 1=in_back, 2=in_left, 3=in_right, 4=in_fire, 5=in_rst -> {mb_off, quad} */\n"
+        f"static const uint8_t doom_in_map[6][2] = {{ {in_map_str} }};\n\n"
+        "/* 8x8 dungeon map: 0=corridor, 1=crimson brick, 2=cyan pillar, 3=emerald exit portal */\n"
+        "static const uint8_t doom_map[8][8] = {\n"
+        + map_rows
+        + "\n};\n\n"
+        + _fmt_cell_coords("doom_px_xy", px_coords)
+        + _fmt_cell_coords("doom_py_xy", py_coords)
+        + _fmt_cell_coords("doom_ang_xy", ang_coords)
+        + _fmt_cell_coords("doom_step_xy", step_coords)
+        + _fmt_cell_coords("doom_fire_xy", fire_coords)
+        + _fmt_cell_coords("doom_out_px_xy", out_px_coords)
+        + _fmt_cell_coords("doom_out_py_xy", out_py_coords)
+        + _fmt_cell_coords("doom_out_ang_xy", out_ang_coords)
+        + "\n"
+        + _fmt_col_cell_coords("doom_out_dist_xy", out_dist_coords, num_cols, 4)
+        + "\n"
+        + _fmt_col_cell_coords("doom_out_mat_xy", out_mat_coords, num_cols, 2)
+        + "\n"
+        + _fmt_cell_coords("doom_out_shade_xy", out_shade_coords)
+        + "\n"
+        + _fmt_col_cell_coords("doom_rx_xy", rx_coords, num_cols, 7)
+        + "\n"
+        + _fmt_col_cell_coords("doom_ry_xy", ry_coords, num_cols, 7)
+        + "\n"
+        + _c_array("doom_init_lz", init_lz)
+        + "\n"
+        + _c_array("doom_f1_prefix_lz", f1_prefix_lz)
+        + "\n"
+        + _c_array("doom_tail_lz", tail_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {num_cols} cols, {prog.loop_frames}f/tick, "
+        f"{prog.netlist.num_state_bits} state bits, {prog.netlist.num_gates} gates, "
+        f"64/64 F1 patch bit-exact):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"f1_prefix={len(f1_prefix)}B (lz {len(f1_prefix_lz)}B), "
+        f"tail={len(tail_bytes)}B (lz {len(tail_lz)}B), "
+        f"total_lz={len(init_lz) + len(f1_prefix_lz) + len(tail_lz)}B"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate LZSS-compressed C stream headers for all HDMI demos.")
     ap.add_argument("--vpu8-width", type=int, default=320)
     ap.add_argument("--vpu8-height", type=int, default=240)
     ap.add_argument(
         "--only",
-        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv"],
+        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv", "doom"],
         default=None,
-        help="Generate only the specified demo header (default: all 8).",
+        help="Generate only the specified demo header (default: all 9).",
     )
     args = ap.parse_args()
 
@@ -851,6 +1040,10 @@ def main() -> None:
     if want("riscv"):
         generate_riscv_header(
             os.path.join(ROOT, "pi", "firmware", "demo_riscv_hdmi", "riscv_stream.h"),
+        )
+    if want("doom"):
+        generate_doom_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_doom_hdmi", "doom_stream.h"),
         )
 
 
