@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate LZSS-compressed C stream headers for all 7 standalone HDMI silicon demos."""
+"""Generate LZSS-compressed C stream headers for all 8 standalone HDMI silicon demos."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,13 @@ from vpu8.h264 import (
 )
 from vpu8.life import build_life_program, make_hdmi_life_world
 from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
+from vpu8.riscv import (
+    build_rv32_netlist,
+    compile_rv32_to_h264,
+    make_rv32_decrypt,
+    make_rv32_fibonacci,
+    make_rv32_primes,
+)
 from vpu8.runtime.pi import _lz_encode
 from vpu8.verilog import compile_verilog_to_h264, make_7seg_visual_layout
 from vpu8.wireworld import build_wireworld_program, make_showcase_circuit
@@ -671,35 +678,180 @@ def generate_verilog_header(out_path: str, width: int = 320, height: int = 240) 
     )
 
 
+def _assert_rv32_layout(
+    state_layout: dict[str, list[int]],
+    state_coords: dict[int, tuple[int, int]],
+    num_words: int,
+    w8: int,
+) -> tuple[int, int]:
+    """Verify RV32E RAM_0..RAM_{N-1} and X1..X15 occupy consecutive linear cells (s%w8, s//w8)."""
+    ram_base_idx = state_layout["RAM_0"][0]
+    for w in range(num_words):
+        bits = state_layout[f"RAM_{w}"]
+        assert len(bits) == 32, f"RAM_{w} expected 32 bits, got {len(bits)}"
+        for bit_idx, s_idx in enumerate(bits):
+            expected_s = ram_base_idx + w * 32 + bit_idx
+            assert s_idx == expected_s, f"RAM_{w}[{bit_idx}] s_idx={s_idx} != {expected_s}"
+            expected_xy = (expected_s % w8, expected_s // w8)
+            assert state_coords[s_idx] == expected_xy, (
+                f"RAM_{w}[{bit_idx}] coords={state_coords[s_idx]} != {expected_xy}"
+            )
+
+    reg_base_idx = state_layout["X1"][0]
+    for r in range(1, 16):
+        bits = state_layout[f"X{r}"]
+        assert len(bits) == 32, f"X{r} expected 32 bits, got {len(bits)}"
+        for bit_idx, s_idx in enumerate(bits):
+            expected_s = reg_base_idx + (r - 1) * 32 + bit_idx
+            assert s_idx == expected_s, f"X{r}[{bit_idx}] s_idx={s_idx} != {expected_s}"
+            expected_xy = (expected_s % w8, expected_s // w8)
+            assert state_coords[s_idx] == expected_xy, (
+                f"X{r}[{bit_idx}] coords={state_coords[s_idx]} != {expected_xy}"
+            )
+
+    return ram_base_idx, reg_base_idx
+
+
+def generate_riscv_header(out_path: str, width: int = 640, height: int = 480) -> None:
+    num_words = 32
+    w8 = width // 8
+
+    nl = build_rv32_netlist(num_words)
+    prog = compile_rv32_to_h264(nl, width=width, height=height)
+    assert prog.loop_frames == 48, f"Expected RV32E loop_frames=48, got {prog.loop_frames}"
+
+    ram_base_idx, reg_base_idx = _assert_rv32_layout(nl.state_layout, prog.state_coords, num_words, w8)
+    assert len(nl.state_layout["PC_W"]) == 5
+    assert len(nl.state_layout["IR"]) == 32
+    assert len(nl.state_layout["T"]) == 5
+    assert len(nl.state_layout["STATE"]) == 8
+    assert len(nl.state_layout["HALTED"]) == 1
+
+    num_state = nl.num_state_bits
+    ram_rows_px = ((num_words * 32) // w8) * 8
+    state_rows_px = ((num_state + w8 - 1) // w8) * 8
+
+    # 3 selectable Frame-0 programs sharing the exact same RV32E hardware loop
+    words_decrypt, decrypt_word, decrypt_nwords = make_rv32_decrypt(num_words)
+    fib_count = 16
+    words_fib, fib_word, fib_count_out = make_rv32_fibonacci(num_words, count=fib_count)
+    assert fib_count_out == fib_count
+    primes_count = 10
+    words_primes, primes_word, primes_count_out = make_rv32_primes(num_words, count=primes_count)
+    assert primes_count_out == primes_count
+
+    sps_pps = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps)
+    init_decrypt = sps_pps + prog.boot_frame(words_decrypt)
+    init_fib = sps_pps + prog.boot_frame(words_fib)
+    init_primes = sps_pps + prog.boot_frame(words_primes)
+    loop_bytes = prog.loop_bytes
+
+    init_decrypt_lz = _lz_encode(init_decrypt)
+    init_fib_lz = _lz_encode(init_fib)
+    init_primes_lz = _lz_encode(init_primes)
+    loop_lz = _lz_encode(loop_bytes)
+    max_init_len = max(len(init_decrypt), len(init_fib), len(init_primes))
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define RV32_WIDTH {width}u\n"
+        f"#define RV32_HEIGHT {height}u\n"
+        f"#define RV32_W8 {w8}u\n"
+        f"#define RV32_NUM_WORDS {num_words}u\n"
+        f"#define RV32_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define RV32_LOOP_LEN {len(loop_bytes)}u\n"
+        f"#define RV32_RAM_BASE_IDX {ram_base_idx}u\n"
+        f"#define RV32_REG_BASE_IDX {reg_base_idx}u\n"
+        f"#define RV32_RAM_ROWS_PX {ram_rows_px}u\n"
+        f"#define RV32_STATE_ROWS_PX {state_rows_px}u\n\n"
+        f"#define RV32_INIT_DECRYPT_LEN {len(init_decrypt)}u\n"
+        f"#define RV32_DECRYPT_WORD {decrypt_word}u\n"
+        f"#define RV32_DECRYPT_NWORDS {decrypt_nwords}u\n\n"
+        f"#define RV32_INIT_FIB_LEN {len(init_fib)}u\n"
+        f"#define RV32_FIB_WORD {fib_word}u\n"
+        f"#define RV32_FIB_COUNT {fib_count}u\n\n"
+        f"#define RV32_INIT_PRIMES_LEN {len(init_primes)}u\n"
+        f"#define RV32_PRIMES_WORD {primes_word}u\n"
+        f"#define RV32_PRIMES_COUNT {primes_count}u\n\n"
+        f"#define RV32_MAX_INIT_LEN {max_init_len}u\n\n"
+        + _c_array("rv32_init_decrypt_lz", init_decrypt_lz)
+        + "\n"
+        + _c_array("rv32_init_fib_lz", init_fib_lz)
+        + "\n"
+        + _c_array("rv32_init_primes_lz", init_primes_lz)
+        + "\n"
+        + _c_array("rv32_loop_lz", loop_lz)
+        + "\n"
+        + _fmt_coords("rv32_pcw_xy", nl.state_layout["PC_W"], prog.state_coords)
+        + _fmt_coords("rv32_ir_xy", nl.state_layout["IR"], prog.state_coords)
+        + _fmt_coords("rv32_t_xy", nl.state_layout["T"], prog.state_coords)
+        + _fmt_coords("rv32_state_xy", nl.state_layout["STATE"], prog.state_coords)
+        + _fmt_coords("rv32_halted_xy", nl.state_layout["HALTED"], prog.state_coords)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {prog.loop_frames}f/tick, "
+        f"{nl.num_state_bits} state bits, {nl.num_comb_gates} comb gates):\n"
+        f"  init_decrypt={len(init_decrypt)}B (lz {len(init_decrypt_lz)}B), "
+        f"init_fib={len(init_fib)}B (lz {len(init_fib_lz)}B), "
+        f"init_primes={len(init_primes)}B (lz {len(init_primes_lz)}B)\n"
+        f"  loop={len(loop_bytes)}B (lz {len(loop_lz)}B), "
+        f"total_lz={len(init_decrypt_lz) + len(init_fib_lz) + len(init_primes_lz) + len(loop_lz)}B"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate LZSS-compressed C stream headers for all HDMI demos.")
     ap.add_argument("--vpu8-width", type=int, default=320)
     ap.add_argument("--vpu8-height", type=int, default=240)
+    ap.add_argument(
+        "--only",
+        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv"],
+        default=None,
+        help="Generate only the specified demo header (default: all 8).",
+    )
     args = ap.parse_args()
 
-    generate_vpu8_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_vpu8_hdmi", "vpu8_stream.h"),
-        width=args.vpu8_width,
-        height=args.vpu8_height,
-    )
-    generate_wireworld_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_wireworld_hdmi", "wireworld_stream.h"),
-    )
-    generate_life_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_life_hdmi", "life_stream.h"),
-    )
-    generate_cluster_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_cluster_hdmi", "cluster_stream.h"),
-    )
-    generate_pong_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_pong_hdmi", "pong_stream.h"),
-    )
-    generate_nn_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_nn_hdmi", "nn_stream.h"),
-    )
-    generate_verilog_header(
-        os.path.join(ROOT, "pi", "firmware", "demo_verilog_hdmi", "verilog_stream.h"),
-    )
+    def want(name: str) -> bool:
+        return args.only is None or args.only == name
+
+    if want("vpu8"):
+        generate_vpu8_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_vpu8_hdmi", "vpu8_stream.h"),
+            width=args.vpu8_width,
+            height=args.vpu8_height,
+        )
+    if want("wireworld"):
+        generate_wireworld_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_wireworld_hdmi", "wireworld_stream.h"),
+        )
+    if want("life"):
+        generate_life_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_life_hdmi", "life_stream.h"),
+        )
+    if want("cluster"):
+        generate_cluster_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_cluster_hdmi", "cluster_stream.h"),
+        )
+    if want("pong"):
+        generate_pong_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_pong_hdmi", "pong_stream.h"),
+        )
+    if want("nn"):
+        generate_nn_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_nn_hdmi", "nn_stream.h"),
+        )
+    if want("verilog"):
+        generate_verilog_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_verilog_hdmi", "verilog_stream.h"),
+        )
+    if want("riscv"):
+        generate_riscv_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_riscv_hdmi", "riscv_stream.h"),
+        )
 
 
 if __name__ == "__main__":

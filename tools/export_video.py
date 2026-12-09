@@ -25,6 +25,16 @@ from vpu8.cpu import (
 from vpu8.h264 import encode_pps_nal, encode_sps_nal
 from vpu8.life import LIFE_ALIVE, build_life_program, life_step_ref, make_hdmi_life_world
 from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
+from vpu8.riscv import (
+    STATE_NAMES,
+    build_rv32_netlist,
+    compile_rv32_to_h264,
+    make_rv32_decrypt,
+    make_rv32_fibonacci,
+    make_rv32_primes,
+    rv32_disasm,
+    rv32_run,
+)
 from vpu8.verilog import compile_verilog_to_h264, make_7seg_visual_layout
 from vpu8.wireworld import (
     WW_COPPER,
@@ -45,6 +55,9 @@ DEFAULT_TICKS: dict[str, int] = {
     "nn": 1,
     "verilog-7seg": 20,
     "verilog-simon": 16,
+    "riscv-decrypt": 4500,
+    "riscv-fib": 3900,
+    "riscv-primes": 4000,
 }
 
 
@@ -165,6 +178,23 @@ def _fmt_ascii(data: list[int]) -> str:
     return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
 
 
+def _words_to_bytes_le(words: list[int]) -> list[int]:
+    out: list[int] = []
+    for w in words:
+        out.append(w & 0xFF)
+        out.append((w >> 8) & 0xFF)
+        out.append((w >> 16) & 0xFF)
+        out.append((w >> 24) & 0xFF)
+    return out
+
+
+def _rv32_state_name(state_oh: int) -> str:
+    for i, name in enumerate(STATE_NAMES):
+        if state_oh & (1 << i):
+            return name
+    return f"0x{state_oh:02x}"
+
+
 def _fmt_size(nbytes: int) -> str:
     if nbytes >= 1024 * 1024:
         return f"{nbytes / (1024 * 1024):.2f} MiB ({nbytes:,} B)"
@@ -190,6 +220,9 @@ def main() -> None:
             "nn",
             "verilog-7seg",
             "verilog-simon",
+            "riscv-decrypt",
+            "riscv-fib",
+            "riscv-primes",
         ],
         help="Silicon demo to compile and export.",
     )
@@ -201,8 +234,8 @@ def main() -> None:
     )
     ap.add_argument(
         "--message",
-        default="DECODED BY H264!",
-        help="Plaintext message for --demo vpu8-decrypt (default: 'DECODED BY H264!').",
+        default=None,
+        help="Plaintext message for vpu8-decrypt (default: 'DECODED BY H264!') or riscv-decrypt (default: 'RISC-V RV32E IN H.264!! ').",
     )
     ap.add_argument(
         "--digit",
@@ -243,10 +276,11 @@ def main() -> None:
 
     if args.demo == "vpu8-decrypt":
         mem_size = 64
+        msg = args.message if args.message is not None else "DECODED BY H264!"
         nl = build_vpu8_netlist(mem_size)
         prog = compile_vpu8_program(nl, width=320, height=240)
         img, buf_addr, msg_len = make_decrypt_program(
-            mem_size, plaintext=args.message, key_init=73, key_step=29
+            mem_size, plaintext=msg, key_init=73, key_step=29
         )
         init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(img)
         loop_bytes = prog.loop_bytes
@@ -256,7 +290,7 @@ def main() -> None:
             mem, regs = prog.read_state_from_y(y)
             buf = mem[buf_addr : buf_addr + msg_len]
             text = _fmt_ascii(buf)
-            matched = sum(1 for a, b in zip(buf, args.message.encode("latin-1")) if a == b)
+            matched = sum(1 for a, b in zip(buf, msg.encode("latin-1")) if a == b)
             print(
                 f"[verify] vpu8-decrypt @ tick {ticks}: "
                 f"PC={regs['PC']} T={regs['T']} S=0x{regs['S']:02x} | "
@@ -530,6 +564,94 @@ def main() -> None:
             )
             if not exact:
                 print(f"  expected={ref_out}\n  got     ={out}")
+                raise SystemExit(1)
+
+    elif args.demo == "riscv-decrypt":
+        num_words = 32
+        msg = args.message if args.message is not None else "RISC-V RV32E IN H.264!! "
+        nl = build_rv32_netlist(num_words)
+        prog = compile_rv32_to_h264(nl, width=640, height=480)
+        words, buf_word, num_buf_words = make_rv32_decrypt(num_words, plaintext=msg)
+        ref_mem, _, _, _ = rv32_run(words)
+        ref_buf_words = ref_mem[buf_word : buf_word + num_buf_words]
+        ref_buf_bytes = _words_to_bytes_le(ref_buf_words)
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(words)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            ram, regs, meta = prog.read_state_from_y(y)
+            buf_words = ram[buf_word : buf_word + num_buf_words]
+            buf_bytes = _words_to_bytes_le(buf_words)
+            text = _fmt_ascii(buf_bytes)
+            matched = sum(1 for a, b in zip(buf_bytes, ref_buf_bytes) if a == b)
+            done_words = max(0, min(num_buf_words, (regs[1] // 4) - buf_word))
+            if meta["HALTED"]:
+                ok = buf_words == ref_buf_words
+            else:
+                ok = buf_words[:done_words] == ref_buf_words[:done_words]
+            print(
+                f"[verify] riscv-decrypt @ tick {ticks}: "
+                f"PC=0x{meta['PC']:02x} T={meta['T']} STATE={_rv32_state_name(meta['STATE'])} "
+                f"HALTED={meta['HALTED']} IR=\"{rv32_disasm(meta['IR'])}\" | "
+                f"buf=\"{text}\" ({matched}/{len(ref_buf_bytes)} chars decrypted) | "
+                f"ref_check={'PASS' if ok else 'MISMATCH'}"
+            )
+            if not ok:
+                raise SystemExit(1)
+
+    elif args.demo == "riscv-fib":
+        num_words = 32
+        fib_count = 16
+        nl = build_rv32_netlist(num_words)
+        prog = compile_rv32_to_h264(nl, width=640, height=480)
+        words, out_word, _ = make_rv32_fibonacci(num_words, count=fib_count)
+        ref_mem, _, _, _ = rv32_run(words)
+        ref_fib = ref_mem[out_word : out_word + fib_count]
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(words)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            ram, _, meta = prog.read_state_from_y(y)
+            fib_vals = ram[out_word : out_word + fib_count]
+            computed = [v for v in fib_vals if v != 0]
+            ok = (fib_vals == ref_fib) if meta["HALTED"] else (computed == ref_fib[: len(computed)])
+            print(
+                f"[verify] riscv-fib @ tick {ticks}: "
+                f"PC=0x{meta['PC']:02x} T={meta['T']} STATE={_rv32_state_name(meta['STATE'])} "
+                f"HALTED={meta['HALTED']} IR=\"{rv32_disasm(meta['IR'])}\" | "
+                f"fib({len(computed)}/{fib_count})={computed} | "
+                f"ref_check={'PASS' if ok else 'MISMATCH'}"
+            )
+            if not ok:
+                raise SystemExit(1)
+
+    elif args.demo == "riscv-primes":
+        num_words = 32
+        primes_count = 10
+        nl = build_rv32_netlist(num_words)
+        prog = compile_rv32_to_h264(nl, width=640, height=480)
+        words, out_word, _ = make_rv32_primes(num_words, count=primes_count)
+        ref_mem, _, _, _ = rv32_run(words)
+        ref_primes = ref_mem[out_word : out_word + primes_count]
+        init_bytes = encode_sps_nal(prog.sps) + encode_pps_nal(prog.pps) + prog.boot_frame(words)
+        loop_bytes = prog.loop_bytes
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            ram, _, meta = prog.read_state_from_y(y)
+            prime_vals = ram[out_word : out_word + primes_count]
+            computed = [v for v in prime_vals if v != 0]
+            ok = (prime_vals == ref_primes) if meta["HALTED"] else (computed == ref_primes[: len(computed)])
+            print(
+                f"[verify] riscv-primes @ tick {ticks}: "
+                f"PC=0x{meta['PC']:02x} T={meta['T']} STATE={_rv32_state_name(meta['STATE'])} "
+                f"HALTED={meta['HALTED']} IR=\"{rv32_disasm(meta['IR'])}\" | "
+                f"primes({len(computed)}/{primes_count})={computed} | "
+                f"ref_check={'PASS' if ok else 'MISMATCH'}"
+            )
+            if not ok:
                 raise SystemExit(1)
 
     else:
