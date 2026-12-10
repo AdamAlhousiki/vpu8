@@ -6,6 +6,7 @@ The ARM CPU runs **zero** program logic, game physics, neural-network math, or r
 
 - **Presentation Playbook & Ordered Demo Commands:** [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md)
 - **From-First-Principles Technical Guide:** [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)
+- **DOOM1.WAD E1M1 Architecture & CPU/GPU/Decoder Split:** [docs/DOOM_E1M1_ARCHITECTURE.md](docs/DOOM_E1M1_ARCHITECTURE.md)
 
 ---
 
