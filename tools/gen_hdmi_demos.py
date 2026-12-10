@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate LZSS-compressed C stream headers for all 10 standalone HDMI silicon demos."""
+"""Generate LZSS-compressed C stream headers for all 11 standalone HDMI silicon demos."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,13 @@ from vpu8.cpu import (
     make_mini_fib_program,
 )
 from vpu8.doom import DEFAULT_NUM_COLS, DUNGEON_MAP, compile_doom_to_h264
+from vpu8.doom_wad import (
+    DEFAULT_NUM_COLS as E1M1_DEFAULT_NUM_COLS,
+    INPUT_NAMES as E1M1_INPUT_NAMES,
+    RAY_STEPS as E1M1_RAY_STEPS,
+    compile_e1m1_to_h264,
+    get_default_e1m1_world,
+)
 from vpu8.h264 import (
     ebsp_to_rbsp,
     encode_idr_ipcm_frame,
@@ -1234,15 +1241,230 @@ def generate_ai_doom_header(
     )
 
 
+def generate_e1m1_header(
+    out_path: str = "pi/firmware/demo_e1m1_hdmi/e1m1_stream.h",
+    num_cols: int = E1M1_DEFAULT_NUM_COLS,
+    width: int = 640,
+    height: int = 432,
+) -> None:
+    world = get_default_e1m1_world()
+    prog = compile_e1m1_to_h264(world=world, num_cols=num_cols, width=width, height=height)
+    tpl = prog.export_c_patch_template()
+
+    assert num_cols == 24, f"Expected E1M1 num_cols=24, got {num_cols}"
+    assert prog.loop_frames == 32, f"Expected E1M1 loop_frames=32, got {prog.loop_frames}"
+    assert prog.num_in_mbs == 2, f"Expected E1M1 num_in_mbs=2, got {prog.num_in_mbs}"
+    assert tpl["nal_header"] == 0x41, f"Unexpected nal_header: {tpl['nal_header']:#x}"
+    assert tpl["inter_ipcm_header"] == b"\x83\x10", f"Unexpected inter_ipcm_header: {tpl['inter_ipcm_header']!r}"
+    assert tpl["rbsp_trailer"] == b"\x80", f"Unexpected rbsp_trailer: {tpl['rbsp_trailer']!r}"
+
+    input_order = list(E1M1_INPUT_NAMES)
+    assert input_order == ["in_fwd", "in_back", "in_left", "in_right", "in_fire", "in_use", "in_rst"]
+    in_map: list[tuple[int, int]] = []
+    for name in input_order:
+        pins = tpl["input_signals"][name]
+        assert len(pins) == 1, f"Expected 1-bit input {name}, got {pins}"
+        pin_idx = pins[0]
+        mb_off = pin_idx // 4
+        quad = pin_idx % 4
+        assert mb_off in (0, 1) and quad in (0, 1, 2, 3)
+        in_map.append((mb_off, quad))
+
+    f1_prefix = tpl["frame1_rbsp_prefix"]
+    assert len(f1_prefix) > 0
+
+    # Exhaustively verify C Frame-1 live-input RBSP patcher matches encode_frame1_for_inputs BIT-FOR-BIT
+    # for all 2^7 = 128 controller input combinations!
+    chroma_128 = bytes([128]) * 128
+    for mask in range(1 << len(input_order)):
+        inp_dict = {name: (mask >> i) & 1 for i, name in enumerate(input_order)}
+        ref_f1 = prog.encode_frame1_for_inputs(inp_dict)
+
+        mb_quads = [[0x00, 0x00, 0x00, 0x00] for _ in range(prog.num_in_mbs)]
+        for i, (mb_off, quad) in enumerate(in_map):
+            if (mask >> i) & 1:
+                mb_quads[mb_off][quad] = 0x7F
+
+        rbsp = bytearray(f1_prefix)
+        for mb_i in range(prog.num_in_mbs):
+            if mb_i > 0:
+                rbsp.append(0x83)
+                rbsp.append(0x10)
+            q0, q1, q2, q3 = mb_quads[mb_i]
+            top_row = bytes([q0]) * 8 + bytes([q1]) * 8
+            bot_row = bytes([q2]) * 8 + bytes([q3]) * 8
+            rbsp.extend(top_row * 8)
+            rbsp.extend(bot_row * 8)
+            rbsp.extend(chroma_128)
+        rbsp.append(0x80)
+
+        patched_f1 = b"\x00\x00\x00\x01" + rbsp_to_ebsp(bytes([0x41]) + bytes(rbsp))
+        assert patched_f1 == ref_f1, f"E1M1 Frame-1 patch mismatch for mask=0x{mask:02x}"
+
+    # Verify all registered outputs share state_coords (zero duplicate output cells)
+    for sig in prog.output_coords:
+        expected = [prog.state_coords[s] for s in prog.netlist.state_signals[sig]]
+        assert prog.output_coords[sig] == expected, f"Output {sig} coords mismatch state_coords"
+
+    def state_xy(sig: str) -> list[tuple[int, int]]:
+        return [prog.state_coords[s] for s in prog.netlist.state_signals[sig]]
+
+    px_coords = state_xy("px")
+    py_coords = state_xy("py")
+    ang_coords = state_xy("ang")
+    step_coords = state_xy("step")
+    fire_coords = state_xy("fire_anim")
+    hp_coords = state_xy("player_hp")
+    ammo_coords = state_xy("player_ammo")
+    hurt_coords = state_xy("hurt_flash")
+    kills_coords = state_xy("kills")
+    door0_coords = state_xy("door0_open")
+    door1_coords = state_xy("door1_open")
+    medkit_coords = state_xy("medkit_taken")
+    win_coords = state_xy("level_win")
+
+    out_px_coords = prog.output_coords["out_px"]
+    out_py_coords = prog.output_coords["out_py"]
+    out_ang_coords = prog.output_coords["out_ang"]
+    out_dist_coords = prog.output_coords["out_dist"]
+    out_tex_coords = prog.output_coords["out_tex"]
+    out_u_coords = prog.output_coords["out_u"]
+    out_shade_coords = prog.output_coords["out_shade"]
+
+    rx_coords = state_xy("rx")
+    ry_coords = state_xy("ry")
+
+    ex_coords = [xy for i in range(3) for xy in prog.output_coords[f"e{i}_x"]]
+    ey_coords = [xy for i in range(3) for xy in prog.output_coords[f"e{i}_y"]]
+    ehp_coords = [xy for i in range(3) for xy in prog.output_coords[f"e{i}_hp"]]
+    ehurt_coords = [xy for i in range(3) for xy in prog.output_coords[f"e{i}_hurt"]]
+    efire_coords = [xy for i in range(3) for xy in prog.output_coords[f"e{i}_fire"]]
+
+    assert len(px_coords) == 8 and len(py_coords) == 8 and len(ang_coords) == 6
+    assert len(step_coords) == 4 and len(fire_coords) == 2
+    assert len(hp_coords) == 7 and len(ammo_coords) == 6
+    assert len(hurt_coords) == 2 and len(kills_coords) == 2
+    assert len(door0_coords) == 1 and len(door1_coords) == 1
+    assert len(medkit_coords) == 1 and len(win_coords) == 1
+    assert len(out_px_coords) == 8 and len(out_py_coords) == 8 and len(out_ang_coords) == 6
+    assert len(out_dist_coords) == num_cols * 4
+    assert len(out_tex_coords) == num_cols * 3
+    assert len(out_u_coords) == num_cols * 4
+    assert len(out_shade_coords) == num_cols
+    assert len(rx_coords) == num_cols * 8 and len(ry_coords) == num_cols * 8
+    assert len(ex_coords) == 3 * 8 and len(ey_coords) == 3 * 8
+    assert len(ehp_coords) == 3 * 2 and len(ehurt_coords) == 3 * 2 and len(efire_coords) == 3 * 2
+
+    all_fixed_y = [gy for _, gy in prog.state_coords.values()] + [
+        gy for coords in prog.output_coords.values() for _, gy in coords
+    ]
+    state_rows_px = (max(all_fixed_y) + 1) * 8
+
+    init_bytes = tpl["sps_pps_bytes"] + tpl["boot_frame_bytes"]
+    tail_bytes = tpl["frames_2_to_K_bytes"]
+
+    init_lz = _lz_encode(init_bytes)
+    f1_prefix_lz = _lz_encode(f1_prefix)
+    tail_lz = _lz_encode(tail_bytes)
+
+    in_map_str = ", ".join(f"{{{m}, {q}}}" for m, q in in_map)
+    map_rows = "\n".join(
+        "    { " + ", ".join(str(v) for v in row) + " },"
+        for row in world.grid
+    )
+
+    content = (
+        "#pragma once\n"
+        "#include <stdint.h>\n\n"
+        f"#define E1M1_WIDTH {width}u\n"
+        f"#define E1M1_HEIGHT {height}u\n"
+        f"#define E1M1_NUM_COLS {num_cols}u\n"
+        f"#define E1M1_RAY_STEPS {E1M1_RAY_STEPS}u\n"
+        f"#define E1M1_LOOP_FRAMES {prog.loop_frames}u\n"
+        f"#define E1M1_NUM_IN_MBS {prog.num_in_mbs}u\n"
+        f"#define E1M1_NUM_INPUTS {len(input_order)}u\n"
+        f"#define E1M1_INIT_LEN {len(init_bytes)}u\n"
+        f"#define E1M1_F1_PREFIX_LEN {len(f1_prefix)}u\n"
+        f"#define E1M1_TAIL_LEN {len(tail_bytes)}u\n"
+        f"#define E1M1_STATE_ROWS_PX {state_rows_px}u\n"
+        "#define E1M1_F1_NAL_HDR 0x41u\n"
+        "#define E1M1_INTER_MB_0 0x83u\n"
+        "#define E1M1_INTER_MB_1 0x10u\n"
+        "#define E1M1_RBSP_TRAILER 0x80u\n\n"
+        "/* Input pin order: 0=in_fwd, 1=in_back, 2=in_left, 3=in_right, 4=in_fire, 5=in_use, 6=in_rst -> {mb_off, quad} */\n"
+        f"static const uint8_t e1m1_in_map[7][2] = {{ {in_map_str} }};\n\n"
+        "/* 16x16 E1M1: Hangar map from DOOM1.WAD: 0=open, 1=STARTAN3, 2=BROWNGRN, 3=COMPTILE, 4=BROWN1, 5=BIGDOOR2, 6=BIGDOOR4, 7=EXITDOOR */\n"
+        "static const uint8_t e1m1_map[16][16] = {\n"
+        + map_rows
+        + "\n};\n\n"
+        + _fmt_cell_coords("e1m1_px_xy", px_coords)
+        + _fmt_cell_coords("e1m1_py_xy", py_coords)
+        + _fmt_cell_coords("e1m1_ang_xy", ang_coords)
+        + _fmt_cell_coords("e1m1_step_xy", step_coords)
+        + _fmt_cell_coords("e1m1_fire_xy", fire_coords)
+        + _fmt_cell_coords("e1m1_hp_xy", hp_coords)
+        + _fmt_cell_coords("e1m1_ammo_xy", ammo_coords)
+        + _fmt_cell_coords("e1m1_hurt_xy", hurt_coords)
+        + _fmt_cell_coords("e1m1_kills_xy", kills_coords)
+        + _fmt_cell_coords("e1m1_door0_xy", door0_coords)
+        + _fmt_cell_coords("e1m1_door1_xy", door1_coords)
+        + _fmt_cell_coords("e1m1_medkit_xy", medkit_coords)
+        + _fmt_cell_coords("e1m1_win_xy", win_coords)
+        + _fmt_cell_coords("e1m1_out_px_xy", out_px_coords)
+        + _fmt_cell_coords("e1m1_out_py_xy", out_py_coords)
+        + _fmt_cell_coords("e1m1_out_ang_xy", out_ang_coords)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_out_dist_xy", out_dist_coords, num_cols, 4)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_out_tex_xy", out_tex_coords, num_cols, 3)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_out_u_xy", out_u_coords, num_cols, 4)
+        + "\n"
+        + _fmt_cell_coords("e1m1_out_shade_xy", out_shade_coords)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_rx_xy", rx_coords, num_cols, 8)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_ry_xy", ry_coords, num_cols, 8)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_ex_xy", ex_coords, 3, 8)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_ey_xy", ey_coords, 3, 8)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_ehp_xy", ehp_coords, 3, 2)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_ehurt_xy", ehurt_coords, 3, 2)
+        + "\n"
+        + _fmt_col_cell_coords("e1m1_efire_xy", efire_coords, 3, 2)
+        + "\n"
+        + _c_array("e1m1_init_lz", init_lz)
+        + "\n"
+        + _c_array("e1m1_f1_prefix_lz", f1_prefix_lz)
+        + "\n"
+        + _c_array("e1m1_tail_lz", tail_lz)
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        f.write(content)
+    print(
+        f"wrote {out_path} ({width}x{height}, {num_cols} cols, {prog.loop_frames}f/tick, "
+        f"{prog.netlist.num_state_bits} state bits, {prog.netlist.num_gates} gates, "
+        f"128/128 F1 patch bit-exact):\n"
+        f"  init={len(init_bytes)}B (lz {len(init_lz)}B), "
+        f"f1_prefix={len(f1_prefix)}B (lz {len(f1_prefix_lz)}B), "
+        f"tail={len(tail_bytes)}B (lz {len(tail_lz)}B), "
+        f"total_lz={len(init_lz) + len(f1_prefix_lz) + len(tail_lz)}B"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate LZSS-compressed C stream headers for all HDMI demos.")
     ap.add_argument("--vpu8-width", type=int, default=320)
     ap.add_argument("--vpu8-height", type=int, default=240)
     ap.add_argument(
         "--only",
-        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv", "doom", "ai-doom"],
+        choices=["vpu8", "wireworld", "life", "cluster", "pong", "nn", "verilog", "riscv", "doom", "ai-doom", "e1m1"],
         default=None,
-        help="Generate only the specified demo header (default: all 10).",
+        help="Generate only the specified demo header (default: all 11).",
     )
     args = ap.parse_args()
 
@@ -1290,6 +1512,10 @@ def main() -> None:
     if want("ai-doom"):
         generate_ai_doom_header(
             os.path.join(ROOT, "pi", "firmware", "demo_ai_doom_hdmi", "ai_doom_stream.h"),
+        )
+    if want("e1m1"):
+        generate_e1m1_header(
+            os.path.join(ROOT, "pi", "firmware", "demo_e1m1_hdmi", "e1m1_stream.h"),
         )
 
 

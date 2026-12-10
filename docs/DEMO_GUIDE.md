@@ -145,6 +145,20 @@ uv run tools/pi_play.py pi/firmware/demo_doom_hdmi/main.bin
 
 ---
 
+### Demo 9b: Real 1993 `DOOM1.WAD` `E1M1: Hangar` in H.264 Silicon (`demo_e1m1_hdmi`)
+*Goal: Authentic `DOOM1.WAD` `E1M1` — real WAD textures, opening doors, shootable Zombiemen & Imp, health, ammo, and Doomguy HUD — 100% computed inside 19,097 H.264 `NOT`/`NOR` gates.*
+
+```bash
+uv run tools/pi_play.py pi/firmware/demo_e1m1_hdmi/main.bin
+```
+- **Keys:** **`W`/`S`** move · **`A`/`D`** turn · **`F`/`SPACE`** fire pistol · **`[E]`** open `BIGDOOR2` / `BIGDOOR4` / hit `EXITDOOR` · `[T]` toggle Auto-Tour · **`[X]`** Ray-March X-Ray · `[R]` reset
+- **Stage sequence:**
+  1. Watch Auto-Tour walk down the Hangar between the `STARTAN3` pillars, shoot Zombieman #0 (`AMMO 50 → 48`, `KILLS 1/3`), and slide open `BIGDOOR2` into the blue `COMPTILE` Computer Room.
+  2. Press **`W`/`A`/`S`/`D`/`F`/`E`** to take over live: blast enemies (watch Doomguy’s face wince `STFOUCH` if hit!), grab the Medkit (`+25 HP`), open `BIGDOOR4`, fight the Imp, and press **`[E]`** at `EXITDOOR` to clear `E1M1: Hangar`!
+  3. Emphasize: `19,097` `NOT`/`NOR` gates (`640×432`, `32` f/step, `1,249` FFs) handle ALL raycasting, texture U-coords (`out_u`), doors, enemy AI, hitscan combat, HP, and ammo — zero ARM game logic!
+
+---
+
 ### Demo 10: AI Neural Network Playing 3D DOOM — 100% Static `.mp4` (`demo_ai_doom_hdmi`)
 *Goal: Fuse the 3D raycaster + a trained neural network + a self-rendered 3D display into ONE completely static video loop with ZERO inputs.*
 
@@ -219,6 +233,7 @@ uv run tools/riscv_migrate.py \
 | 7 | Neural Network NPU | `uv run tools/pi_play.py pi/firmware/demo_nn_hdmi/main.bin` | **`0`..`9`** pick digit |
 | 8 | 32-Bit RISC-V CPU | `uv run tools/pi_play.py pi/firmware/demo_riscv_hdmi/main.bin` | `[1]` → `[2]` → `[3]` → `[X]` |
 | 9 | Playable 3D DOOM | `uv run tools/pi_play.py pi/firmware/demo_doom_hdmi/main.bin` | **`W/A/S/D`**, **`F`**, **`[X]`** |
+| 9b | Real `DOOM1.WAD` `E1M1` | `uv run tools/pi_play.py pi/firmware/demo_e1m1_hdmi/main.bin` | **`W/A/S/D`**, **`F`**, **`[E]`** doors! |
 | 10 | AI Plays 3D DOOM | `uv run tools/pi_play.py pi/firmware/demo_ai_doom_hdmi/main.bin` | `open demo_videos/ai_doom.mp4` |
 | 11 | Cross-Vendor Teleport | `uv run tools/riscv_migrate.py --mode roundtrip --flash pi/firmware/demo_riscv_hdmi/main.bin --select-prog 2 --warmup-s 3.0 --apple-ticks 1500 --verbose` | Hands-free! |
 

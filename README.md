@@ -33,8 +33,9 @@ The ARM CPU runs **zero** program logic, game physics, neural-network math, or r
 | 7 | **Video-Codec Neural Network NPU** (`demo_nn_hdmi`) | `320×240`, 16 f/infer | Trained `64 → 16 ReLU → 10` handwritten digit classifier (`100%` showcase / `97.6%` noisy) |
 | 8 | **32-Bit RISC-V (`RV32E`) CPU** (`demo_riscv_hdmi`) | `640×480`, 48 f/tick | Genuine 32-bit RISC-V (`1,595` FFs, `1,722` gates): 32-bit Decrypt, Fibonacci (`1..987`), Primes (`2..29`) |
 | 9 | **Playable 3D DOOM Raycaster** (`demo_doom_hdmi`) | `480×320`, 32 f/step | 24-column parallel 3D raycaster (`8,123` gates, `749` FFs), 3 wall materials, wall-sliding collision, live `W/A/S/D` + Fire |
-| 10 | **AI Plays 3D DOOM** (`demo_ai_doom_hdmi`) | `480×320`, 32 f/step | 24-col 3D DOOM + trained recurrent NN (`17 → 8 → 4`) + self-rendered `24×8` 3D corridor in **ONE 100% static video loop** (`8,665` gates, `0` inputs) |
-| 11 | **Live Cross-Vendor CPU Migration** (`tools/riscv_migrate.py`) | `640×480` → `200 B` ckpt | Freezes a running 32-bit RISC-V CPU mid-instruction into **200 bytes** and teleports it live between **Pi Zero VideoCore IV ↔ Apple Silicon `VideoToolbox` (`4,622 fps`) ↔ FFmpeg** (100% bit-exact) |
+| 10 | **Real `DOOM1.WAD` `E1M1: Hangar`** (`demo_e1m1_hdmi`) | `640×432`, 32 f/step | Genuine `DOOM1.WAD` `E1M1` (`19,097` gates, `1,249` FFs): textured 24-ray engine (`out_u`), opening `BIGDOOR2`/`BIGDOOR4` (`[E]`), 3 shootable Zombiemen/Imp with AI, HP/Ammo/Medkit, real WAD textures & `STBAR` HUD |
+| 11 | **AI Plays 3D DOOM** (`demo_ai_doom_hdmi`) | `480×320`, 32 f/step | 24-col 3D DOOM + trained recurrent NN (`17 → 8 → 4`) + self-rendered `24×8` 3D corridor in **ONE 100% static video loop** (`8,665` gates, `0` inputs) |
+| 12 | **Live Cross-Vendor CPU Migration** (`tools/riscv_migrate.py`) | `640×480` → `200 B` ckpt | Freezes a running 32-bit RISC-V CPU mid-instruction into **200 bytes** and teleports it live between **Pi Zero VideoCore IV ↔ Apple Silicon `VideoToolbox` (`4,622 fps`) ↔ FFmpeg** (100% bit-exact) |
 
 ---
 
@@ -78,7 +79,7 @@ uv run tools/riscv_migrate.py --mode roundtrip --flash pi/firmware/demo_riscv_hd
 | `docs/DEMO_GUIDE.md` | Ordered final presentation demo script, commands, and keypresses |
 | `docs/HOW_IT_WORKS.md` | Ground-up explanation from `NOR` gates to RISC-V & 3D raycasting |
 | `vpu8/h264/` | Main Profile Level 4.1 CAVLC Annex-B encoder + spec-exact Python reference decoder |
-| `vpu8/{life,wireworld,cpu,verilog,nn,riscv,doom,ai_doom}/` | H.264 silicon compilers for every architecture + `vpu8/riscv/migrate.py` |
+| `vpu8/{life,wireworld,cpu,verilog,nn,riscv,doom,doom_wad,ai_doom}/` | H.264 silicon compilers for every architecture + `DOOM1.WAD` parser + `vpu8/riscv/migrate.py` |
 | `examples/verilog/` | Synthesizable Verilog sources (`counter_7seg.v`, `simon_cipher.v`, `pong.v`, `riscv_rv32e.v`, `doom_raycaster.v`) |
 | `pi/runtime/` | Bare-metal ARMv6 (`libpi`) VCHIQ/MMAL H.264 driver, LZSS decoder, 32-bpp HDMI HUD library |
 | `pi/firmware/` | 10 standalone HDMI demo binaries (`demo_*_hdmi`) + `probe_vchiq` |
@@ -98,7 +99,7 @@ make -C tests
 make -C pi/runtime RUN=0
 for d in probe_vchiq demo_life_hdmi demo_wireworld_hdmi demo_verilog_hdmi \
          demo_vpu8_hdmi demo_cluster_hdmi demo_pong_hdmi demo_nn_hdmi \
-         demo_riscv_hdmi demo_doom_hdmi demo_ai_doom_hdmi; do
+         demo_riscv_hdmi demo_doom_hdmi demo_e1m1_hdmi demo_ai_doom_hdmi; do
     make -C pi/firmware/$d RUN=0
 done
 
@@ -106,5 +107,6 @@ done
 uv run python -m unittest tests/test_nn.py -v
 uv run python tests/test_migrate.py
 uv run python tests/test_doom.py
+uv run python tests/test_doom_e1m1.py
 uv run python tests/test_ai_doom.py
 ```

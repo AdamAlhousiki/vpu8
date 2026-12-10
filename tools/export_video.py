@@ -39,6 +39,14 @@ from vpu8.doom import (
     unpack_col_field,
     unpack_doom_frame,
 )
+from vpu8.doom_wad import (
+    DEFAULT_NUM_COLS as E1M1_DEFAULT_NUM_COLS,
+    compile_e1m1_to_h264,
+    e1m1_step_ref,
+    get_default_e1m1_world,
+    make_e1m1_initial_state,
+    unpack_e1m1_frame,
+)
 from vpu8.h264 import encode_pps_nal, encode_sps_nal
 from vpu8.life import LIFE_ALIVE, build_life_program, life_step_ref, make_hdmi_life_world
 from vpu8.nn import SHOWCASE_DIGITS, compile_nn_to_h264, get_pretrained_model
@@ -77,6 +85,7 @@ DEFAULT_TICKS: dict[str, int] = {
     "riscv-primes": 4000,
     "doom": 96,
     "ai-doom": 480,
+    "e1m1": 240,
 }
 
 
@@ -222,6 +231,68 @@ def _fmt_size(nbytes: int) -> str:
     return f"{nbytes} B"
 
 
+def _render_e1m1_ascii_3d(
+    out_dist: list[int],
+    out_tex: list[int],
+    out_shade: list[int],
+    height: int = 14,
+    fire_anim: int = 0,
+) -> str:
+    """Render a 2-chars-per-column ASCII 3D perspective viewport for E1M1 textures (1..7)."""
+    n_cols = len(out_dist)
+    # 1=STARTAN3, 2=BROWNGRN, 3=COMPTILE, 4=BROWN1, 5=BIGDOOR2, 6=BIGDOOR4, 7=EXITDOOR
+    wall_glyph = {
+        (1, 0): "##", (1, 1): "::",
+        (2, 0): "%%", (2, 1): ";;",
+        (3, 0): "@@", (3, 1): "==",
+        (4, 0): "&&", (4, 1): "--",
+        (5, 0): "[]", (5, 1): "{}",
+        (6, 0): "][", (6, 1): "}{",
+        (7, 0): "$$", (7, 1): "++",
+    }
+    border = "+" + "--" * n_cols + "+"
+    rows: list[str] = [border]
+    half_h = height / 2.0
+
+    for r in range(height):
+        line = ["|"]
+        for c in range(n_cols):
+            d = out_dist[c]
+            t = out_tex[c]
+            s = out_shade[c]
+            if t == 0:
+                wall_h = 0
+            else:
+                eff_d = max(1, d - 1)
+                wall_h = min(height, max(2, int(round((height * 2.4) / eff_d))))
+            top = int(round(half_h - wall_h / 2.0))
+            bot = top + wall_h
+            if top <= r < bot:
+                line.append(wall_glyph.get((t, s), "##"))
+            elif r < top:
+                line.append("  ")
+            else:
+                line.append(".." if r >= height - 3 else " .")
+        line.append("|")
+        rows.append("".join(line))
+
+    if fire_anim > 0 and height >= 4:
+        mid = 1 + n_cols
+        row_gun = list(rows[-1])
+        row_flash = list(rows[-2])
+        if mid + 2 < len(row_gun):
+            row_gun[mid - 2 : mid + 2] = list("/||\\")
+            if fire_anim >= 2:
+                row_flash[mid - 2 : mid + 2] = list("*##*")
+            else:
+                row_flash[mid - 1 : mid + 1] = list("**")
+        rows[-1] = "".join(row_gun)
+        rows[-2] = "".join(row_flash)
+
+    rows.append(border)
+    return "\n".join(rows)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Export standalone playable Annex-B .h264 (and optional lossless .mp4) proof videos."
@@ -244,6 +315,7 @@ def main() -> None:
             "riscv-primes",
             "doom",
             "ai-doom",
+            "e1m1",
         ],
         help="Silicon demo to compile and export.",
     )
@@ -826,6 +898,95 @@ def main() -> None:
                     f"  got     : pos=({st.out_px},{st.out_py}) ang={st.out_ang} "
                     f"H={st.ai_h} ACT={st.ai_act} mem={st.ai_mem}"
                 )
+                raise SystemExit(1)
+
+    elif args.demo == "e1m1":
+        world = get_default_e1m1_world()
+        num_cols = E1M1_DEFAULT_NUM_COLS
+        prog = compile_e1m1_to_h264(world=world, num_cols=num_cols, width=640, height=432)
+        width, height, loop_frames = prog.width, prog.height, prog.loop_frames
+
+        # Scripted authentic E1M1: Hangar playthrough (16 ticks = 1 complete 3D frame):
+        #   Frames 0..5:   Walk North down Hangar between STARTAN3 pillars, shoot & kill Zombieman #0
+        #   Frames 6..14:  Advance past pillars and turn right to frame BIGDOOR2 + Computer Room
+        #   Frames 15..19: Approach & open BIGDOOR2 (in_use=1) and look into the Blue Computer Room
+        frame_script: list[dict[str, int]] = [
+            {"in_fwd": 1},                                # F0: walk down Hangar
+            {"in_fwd": 1, "in_fire": 1},                  # F1: shoot Zombieman #0 (HP 2->1)
+            {"in_fwd": 1},                                # F2: advance down Hangar
+            {"in_fwd": 1},                                # F3: advance down Hangar
+            {"in_fwd": 1, "in_right": 1},                 # F4: slight turn NE (ang=50)
+            {"in_fwd": 1, "in_fire": 1},                  # F5: kill Zombieman #0 (HP 1->0, kills=1)
+            {"in_fwd": 1},                                # F6: stride between Hangar pillars
+            {"in_fwd": 1},                                # F7
+            {"in_fwd": 1},                                # F8
+            {"in_fwd": 1},                                # F9
+            {"in_fwd": 1},                                # F10
+            {"in_fwd": 1, "in_right": 1},                 # F11: turn toward BIGDOOR2 (ang=52)
+            {"in_fwd": 1, "in_right": 1},                 # F12: clear right pillar (ang=54)
+            {"in_fwd": 1, "in_right": 1},                 # F13: head NE toward BIGDOOR2 (ang=56)
+            {"in_fwd": 1, "in_right": 1, "in_use": 1},    # F14: frame BIGDOOR2 + COMPTILE (ang=58)
+            {"in_fwd": 1, "in_use": 1},                   # F15: approach BIGDOOR2
+            {"in_fwd": 1, "in_use": 1},                   # F16: open BIGDOOR2
+            {"in_fwd": 1, "in_use": 1},                   # F17: look into Blue Computer Room
+            {"in_fwd": 1, "in_right": 1},                 # F18: turn into Computer Room
+            {"in_fwd": 1, "in_right": 1},                 # F19: advance into Computer Room
+        ]
+        ref_state = make_e1m1_initial_state(world=world, num_cols=num_cols)
+        inputs_per_tick: list[dict[str, int]] = []
+        for t in range(ticks):
+            frame_idx = t // 16
+            step_inp = frame_script[frame_idx] if frame_idx < len(frame_script) else {"in_fwd": 1, "in_use": 1}
+            inp = {
+                "in_fwd": step_inp.get("in_fwd", 0),
+                "in_back": step_inp.get("in_back", 0),
+                "in_left": step_inp.get("in_left", 0),
+                "in_right": step_inp.get("in_right", 0),
+                "in_fire": step_inp.get("in_fire", 0),
+                "in_use": step_inp.get("in_use", 0),
+                "in_rst": step_inp.get("in_rst", 0),
+            }
+            inputs_per_tick.append(inp)
+            ref_state = e1m1_step_ref(ref_state, inp, world=world, num_cols=num_cols)
+
+        raw_stream = prog.full_stream(ticks, inputs_per_tick=inputs_per_tick)
+        total_frames = 1 + ticks * loop_frames
+
+        def verify_fn(y: np.ndarray) -> None:
+            out = prog.read_outputs_from_y(y)
+            dec = unpack_e1m1_frame(out, num_cols=num_cols)
+            ref = unpack_e1m1_frame(ref_state, num_cols=num_cols)
+            mismatches = {k: (ref_state[k], out[k]) for k in out if out[k] != ref_state[k]}
+            exact = len(mismatches) == 0 and dec == ref
+            ang_deg = dec["ang"] * 360.0 / 64.0
+            print(
+                f"[verify] e1m1 @ tick {ticks} ({ticks // 16} 3D frames, step={dec['step']}): "
+                f"pos=({dec['px'] / 16.0:.2f},{dec['py'] / 16.0:.2f}) "
+                f"ang={dec['ang']} ({ang_deg:.1f}deg) | "
+                f"HP={dec['player_hp']} AMMO={dec['player_ammo']} KILLS={dec['kills']} "
+                f"fire={dec['fire_anim']} hurt={dec['hurt_flash']} | "
+                f"doors=({dec['door0_open']},{dec['door1_open']}) "
+                f"medkit={dec['medkit_taken']} win={dec['level_win']} | "
+                f"ref_exact={'PASS' if exact else 'MISMATCH'}"
+            )
+            enemy_names = [e[0] for e in world.enemies]
+            enemy_strs = [
+                f"E{i}:{enemy_names[i]}@({e['x'] / 16.0:.2f},{e['y'] / 16.0:.2f}) "
+                f"hp={e['hp']} hurt={e['hurt']} fire={e['fire']}"
+                for i, e in enumerate(dec["enemies"])
+            ]
+            print("  enemies: " + " | ".join(enemy_strs))
+            print(
+                _render_e1m1_ascii_3d(
+                    dec["dist"],
+                    dec["tex"],
+                    dec["shade"],
+                    height=14,
+                    fire_anim=dec["fire_anim"],
+                )
+            )
+            if not exact:
+                print(f"  mismatches={mismatches}")
                 raise SystemExit(1)
 
     else:
