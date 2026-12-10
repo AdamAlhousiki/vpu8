@@ -7,8 +7,8 @@ Why this exists:
 
 Usage:
   # 1) Flash a demo binary AND immediately enter bidirectional raw keyboard mode:
-  python3 tools/pi_play.py pi/firmware/demo_pong_hdmi/main.bin
-  python3 tools/pi_play.py pi/firmware/demo_riscv_hdmi/main.bin
+  uv run tools/pi_play.py demos/06_pong/main.bin
+  uv run tools/pi_play.py demos/11_doom_e1m1/main.bin
 
   # 2) Attach directly to an already-running Pi (e.g. after Ctrl-C'ing my-install):
   python3 tools/pi_play.py

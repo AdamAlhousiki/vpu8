@@ -13,6 +13,9 @@ objs/
 .DS_Store
 tools/pi_power
 tools/vt_decode
+*.h264
+*.mp4
+demo_videos/
 docs/audit_*.md
 docs/brief_*.md
 docs/impl_*.md

@@ -91,7 +91,7 @@ def _find_mid_exec_tick(
 
 
 def _pure_c_crc32(data: bytes) -> int:
-    """Bit-exact Python mirror of rv32_crc32() in pi/firmware/demo_riscv_hdmi/main.c."""
+    """Bit-exact Python mirror of rv32_crc32() in demos/08_riscv/main.c."""
     crc = 0xFFFFFFFF
     for byte in data:
         crc ^= byte

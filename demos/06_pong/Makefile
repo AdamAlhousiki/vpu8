@@ -10,12 +10,12 @@ COMMON_SRC =
 BOOTLOADER = my-install
 OPT_LEVEL = -O3
 RUN = 0
-INC += -I../../runtime
-LIBS += ../../runtime/libvpu8rt.a
+INC += -I../../pi/runtime
+LIBS += ../../pi/runtime/libvpu8rt.a
 CFLAGS_EXTRA += -std=gnu11 -Wextra -Wno-unused-parameter $(EXTRA_DEFS)
 _DEFS_STAMP := $(shell printf '%s\n' '$(EXTRA_DEFS)' > .defs.tmp && cmp -s .defs.tmp .defs || mv .defs.tmp .defs; rm -f .defs.tmp)
 include $(CS240LX_2025_PATH)/libpi/mk/Makefile.robust-v2
 $(prog_objs): .defs
-../../runtime/libvpu8rt.a: FORCE
-	$(MAKE) -C ../../runtime RUN=0
+../../pi/runtime/libvpu8rt.a: FORCE
+	$(MAKE) -C ../../pi/runtime RUN=0
 endif

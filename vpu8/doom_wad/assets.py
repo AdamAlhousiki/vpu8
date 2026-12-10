@@ -4,7 +4,7 @@ Extracts authentic 1993 DOOM1.WAD palette, composite wall textures, sprites,
 Doomguy HUD faces, STBAR status bar, and STTNUM0..9 digits, packs all indexed
 pixel data into a single contiguous blob, LZSS-compresses it with the exact
 format decoded by `pi/runtime/lz.h`, verifies bit-exact round-trip
-decompression, and emits `pi/firmware/demo_e1m1_hdmi/e1m1_assets.h`.
+decompression, and emits `demos/11_doom_e1m1/e1m1_assets.h`.
 
 Usage:
     uv run python -m vpu8.doom_wad.assets [--wad path/to/doom1.wad] [--out path/to/e1m1_assets.h]
@@ -25,7 +25,7 @@ from vpu8.doom_wad.wad import (
 )
 from vpu8.runtime.pi import ROOT_DIR, _lz_encode
 
-DEFAULT_HEADER_PATH = pathlib.Path(ROOT_DIR) / "pi" / "firmware" / "demo_e1m1_hdmi" / "e1m1_assets.h"
+DEFAULT_HEADER_PATH = pathlib.Path(ROOT_DIR) / "demos" / "11_doom_e1m1" / "e1m1_assets.h"
 
 # Dark palette brightness factor (~62% = 159/256) for N/S directional shading & distance fog
 DARK_SCALE_NUM = 159
@@ -263,7 +263,7 @@ def _format_u8_array(name: str, data: bytes, per_line: int = 16) -> str:
 
 
 def generate_e1m1_assets_header(pack: E1M1AssetPack) -> str:
-    """Render `pi/firmware/demo_e1m1_hdmi/e1m1_assets.h` C header content."""
+    """Render `demos/11_doom_e1m1/e1m1_assets.h` C header content."""
     off = pack.offsets
     lines: List[str] = [
         "#pragma once",

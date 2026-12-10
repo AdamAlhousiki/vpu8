@@ -556,7 +556,7 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--ticks", type=int, default=2500, help="Ticks to run on Apple Silicon in pi-to-apple mode")
     ap.add_argument("--apple-ticks", type=int, default=1000, help="Ticks to advance on Apple Silicon in roundtrip mode")
-    ap.add_argument("--flash", default=None, help="Optional: upload demo_riscv_hdmi/main.bin via simple_boot first")
+    ap.add_argument("--flash", default=None, help="Optional: upload demos/08_riscv/main.bin via simple_boot first")
     ap.add_argument("--select-prog", type=int, choices=[1, 2, 3], default=None, help="Optional: send 1/2/3 to Pi first")
     ap.add_argument("--warmup-s", type=float, default=2.0, help="Seconds to let Pi Zero run before checkpointing")
     ap.add_argument("--verbose", action="store_true", help="Echo Pi Zero UART lines")

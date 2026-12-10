@@ -1242,7 +1242,7 @@ def generate_ai_doom_header(
 
 
 def generate_e1m1_header(
-    out_path: str = "pi/firmware/demo_e1m1_hdmi/e1m1_stream.h",
+    out_path: str = "demos/11_doom_e1m1/e1m1_stream.h",
     num_cols: int = E1M1_DEFAULT_NUM_COLS,
     width: int = 640,
     height: int = 432,
@@ -1473,49 +1473,49 @@ def main() -> None:
 
     if want("vpu8"):
         generate_vpu8_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_vpu8_hdmi", "vpu8_stream.h"),
+            os.path.join(ROOT, "demos", "04_vpu8", "vpu8_stream.h"),
             width=args.vpu8_width,
             height=args.vpu8_height,
         )
     if want("wireworld"):
         generate_wireworld_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_wireworld_hdmi", "wireworld_stream.h"),
+            os.path.join(ROOT, "demos", "02_wireworld", "wireworld_stream.h"),
         )
     if want("life"):
         generate_life_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_life_hdmi", "life_stream.h"),
+            os.path.join(ROOT, "demos", "01_life", "life_stream.h"),
         )
     if want("cluster"):
         generate_cluster_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_cluster_hdmi", "cluster_stream.h"),
+            os.path.join(ROOT, "demos", "05_cluster", "cluster_stream.h"),
         )
     if want("pong"):
         generate_pong_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_pong_hdmi", "pong_stream.h"),
+            os.path.join(ROOT, "demos", "06_pong", "pong_stream.h"),
         )
     if want("nn"):
         generate_nn_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_nn_hdmi", "nn_stream.h"),
+            os.path.join(ROOT, "demos", "07_nn", "nn_stream.h"),
         )
     if want("verilog"):
         generate_verilog_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_verilog_hdmi", "verilog_stream.h"),
+            os.path.join(ROOT, "demos", "03_verilog", "verilog_stream.h"),
         )
     if want("riscv"):
         generate_riscv_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_riscv_hdmi", "riscv_stream.h"),
+            os.path.join(ROOT, "demos", "08_riscv", "riscv_stream.h"),
         )
     if want("doom"):
         generate_doom_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_doom_hdmi", "doom_stream.h"),
+            os.path.join(ROOT, "demos", "09_doom", "doom_stream.h"),
         )
     if want("ai-doom"):
         generate_ai_doom_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_ai_doom_hdmi", "ai_doom_stream.h"),
+            os.path.join(ROOT, "demos", "10_ai_doom", "ai_doom_stream.h"),
         )
     if want("e1m1"):
         generate_e1m1_header(
-            os.path.join(ROOT, "pi", "firmware", "demo_e1m1_hdmi", "e1m1_stream.h"),
+            os.path.join(ROOT, "demos", "11_doom_e1m1", "e1m1_stream.h"),
         )
 
 
