@@ -8,15 +8,11 @@ A timed, minute-by-minute speaker guide for presenting **VPU-8** in **5 minutes 
 
 1. Plug the **Raspberry Pi Zero** into **mini-HDMI** (projector) and **USB-UART** (your Mac).
 2. Make sure no stray terminal is holding the serial port (`lsof /dev/cu.usbserial*` should be empty).
-3. Build `tools/vt_decode` once (for Apple Silicon live migration) and pre-export `ai_doom.mp4` once (for the 30-second QuickTime finale):
+3. Pre-export `ai_doom.mp4` once (for the 30-second QuickTime finale):
 ```bash
-clang -O2 -Wall -Wextra -Werror -fobjc-arc tools/vt_decode.m \
-  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation \
-  -o tools/vt_decode
-
 uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify
 ```
-4. **Golden rule on stage:** Press **`Ctrl-C`** to exit `pi_play.py` before running the next command (especially before the live RISC-V teleportation demo!).
+4. **Golden rule on stage:** Press **`Ctrl-C`** to exit `pi_play.py` before running the next command.
 
 ---
 
@@ -27,7 +23,7 @@ uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4
 | **`0:00 – 0:50`** | **The Trick, Video Compiler & Pi Pipeline** | 3-sentence foundation + how `.h264` circuits are built & flashed |
 | **`0:50 – 1:40`** | **Demo 1 — VPU-8 CPU + `[X]` Gate X-Ray** (`04_vpu8`) | Live decryption + swapping programs on 1 static loop + seeing the hidden gate frames flash! |
 | **`1:40 – 2:20`** | **Demo 2 — Playable Verilog Pong** (`06_pong`) | Proves real-time live input (`W`/`S`) via 2 `I_PCM` macroblocks—impossible to pre-record |
-| **`2:20 – 3:20`** | **Demo 3 — 32-Bit RISC-V Live Teleportation** (`08_riscv`) | Pi Zero VideoCore IV → freeze 200B → Apple Silicon `VideoToolbox` (~4,500 fps) → back to Pi Zero HDMI! |
+| **`2:20 – 3:20`** | **Demo 3 — Genuine 32-Bit RISC-V (`RV32E`) CPU** (`08_riscv`) | Live 32-bit RISC-V disassembler, 16×32-bit regs, Decrypt / Fibonacci / Primes on 1 static loop! |
 | **`3:20 – 4:30`** | **Demo 4 — Real `DOOM1.WAD` `E1M1: Hangar`** (`11_doom_e1m1`) | Playable 1993 E1M1 (`19,097` gates): walk, shoot Zombiemen, open `BIGDOOR2` (`[E]`), `[X]` Ray X-Ray! |
 | **`4:30 – 5:00`** | **Mic-Drop Finale — AI Plays DOOM `.mp4`** (`ai_doom.mp4`) | Open a plain `.mp4` in QuickTime: neural net playing 3D DOOM with zero Pi, zero CPU, zero inputs! |
 
@@ -107,29 +103,22 @@ uv run tools/pi_play.py demos/06_pong/main.bin
 
 ---
 
-## `2:20 – 3:20` — Demo 3: 32-Bit RISC-V Live Cross-Vendor Teleportation (`demos/08_riscv`)
-
-> **Make sure `pi_play.py` is closed (`Ctrl-C`) before running this!**
+## `2:20 – 3:20` — Demo 3: Genuine 32-Bit RISC-V (`RV32E`) Processor (`demos/08_riscv`)
 
 ```bash
-uv run tools/riscv_migrate.py \
-  --mode roundtrip \
-  --flash demos/08_riscv/main.bin \
-  --select-prog 2 \
-  --warmup-s 3.0 \
-  --apple-ticks 1500 \
-  --verbose
+uv run tools/pi_play.py demos/08_riscv/main.bin
 ```
-*(Completely hands-free! Flashes `101 KB` in ~9s, runs 3s on Pi, teleports to MacBook Apple Silicon, beams back to Pi HDMI!)*
+*(Upload time: ~9s)*
 
-- **What you see on HDMI + Mac Terminal:**
-  - **On HDMI:** A full **`640×480` 32-Bit RISC-V (`RV32E`) Silicon Debugger** (`1,595` flip-flops, `1,722` `NOT`/`NOR` gates) with a live RISC-V disassembler (`LW`, `ADD`, `BNE`, `SW`), all 16×32-bit registers (`x0..x15`) flashing amber on writes, RAM dump, Fibonacci output, and the raw `640×480` silicon frame.
-  - **Live Teleportation Sequence (narrate as it happens!):**
-    1. **Pi Zero (Broadcom VideoCore IV)** starts computing 32-bit Fibonacci live on HDMI.
-    2. Script sends `[C]` → freezes all `1,595` flip-flops mid-instruction into a **200-byte CRC32 checkpoint** over UART.
-    3. Script teleports those 200 bytes to your MacBook’s **Apple Silicon hardware `VideoToolbox`** H.264 decoder (`~4,500 fps`!) and bursts **`+1,500` ticks** in ~16 seconds.
-    4. Script sends `[L]` → beams the updated **200 bytes** back into the Pi Zero → **point at HDMI as the Fibonacci sequence and registers instantly jump ahead and keep executing seamlessly!**
-- **Killer line:** *"One running 32-bit RISC-V CPU physically migrated mid-instruction from Broadcom silicon to Apple Silicon and back—because the entire CPU is just standard H.264 video."*
+- **What you see on HDMI:**
+  - **Top/Left Debugger HUD (`640×480`):** Live **built-in 32-bit RISC-V disassembler** (`PC`, `IR`, mnemonics like `LW`, `XOR`, `ADD`, `BNE`, `SW`), all **16 × 32-bit registers (`x0..x15`)** highlighting amber on every write, an **un-rotated 32-word hex RAM dump**, and the live decoded output banner.
+  - **Raw Silicon Panel:** Live `640×480` decoded H.264 frame (**Cyan** top = `1,595` flip-flops, **Green** bottom = `1,722` `NOT`/`NOR` gates).
+- **Live actions (45 seconds):**
+  1. Watch **`[1]`** execute real 32-bit RISC-V instructions decrypting **`"RISC-V RV32E IN H.264!! "`** 4 bytes at a time via `LW`/`XOR`/`SRLI`/`ADD`/`SW`.
+  2. Press **`[2]`** to hot-swap into **32-Bit Fibonacci** (`1, 1, 2, 3, ..., 610, 987`), then press **`[3]`** for **32-Bit Primes** (`2, 3, 5, ..., 29`).
+  3. Tap **`[X]`** briefly to flash Gate X-Ray mode.
+- **Killer line:** *"Using a SERV-inspired 1-bit bit-serial ALU and zero-gate motion-vector register/RAM rotation, we fit a genuine 32-bit RISC-V processor into just `1,722` `NOT`/`NOR` gates—and all three RISC-V programs run on the exact same static 48-frame H.264 video loop."*
+- Press **`Ctrl-C`** to exit.
 
 ---
 
@@ -173,7 +162,7 @@ open ai_doom.mp4
 |---|---|
 | **"Isn't the ARM CPU secretly running the game?"** | *"No—every demo exports to a raw `.h264` file (`tools/export_video.py --verify`) and produces the exact same CPU outputs, AI decisions, and 27,136-frame DOOM playthrough in stock `ffmpeg` on a laptop with zero ARM code."* |
 | **"Aren't you using the Pi's GPU shaders?"** | *"Zero OpenGL, zero shaders, zero QPU compute—we only use the fixed-function H.264 video decoder (`ril.video_decode`) and passive 2D HDMI scanout."* |
-| **"Could the HDMI demo be pre-recorded?"** | *"In Pong (`06_pong`) and `E1M1` DOOM (`11_doom_e1m1`), my live keystrokes are patched into 2 `I_PCM` macroblocks of Frame 1—and in `08_riscv`, we froze a live CPU into 200 bytes and teleported it across two different silicon vendors."* |
+| **"Could the HDMI demo be pre-recorded?"** | *"In Pong (`06_pong`) and `E1M1` DOOM (`11_doom_e1m1`), my live keystrokes (`W/A/S/D/F/E`) are patched into 2 `I_PCM` macroblocks of Frame 1—and in `08_riscv`, pressing `[1]`/`[2]`/`[3]` hot-swaps 3 different RISC-V programs onto the exact same static 48-frame loop."* |
 | **"Why does the ARM draw the DOOM textures instead of H.264?"** | *"H.264 computes 100% of the game state, 3D ray depths, texture U-coordinates (`out_u`), doors, AI, and combat in 19,097 gates; the ARM acts as a passive 1993 VGA texture blitter so you see real `DOOM1.WAD` art instead of 1,249 grayscale bits (and `ai_doom.mp4` proves H.264 can self-render 3D pixels directly too)."* |
 
 ---
