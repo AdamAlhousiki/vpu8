@@ -4,6 +4,8 @@
 
 No OpenGL. No GPU shaders. No ARM game logic, physics, AI, or CPU emulation.
 
+> **Giving a 5-minute live demo?** Use the timed, minute-by-minute speaker playbook in **[PRESENTATION.md](PRESENTATION.md)**.
+
 ---
 
 ## 1. How Work Is Delegated (H.264 Decoder vs. ARM CPU vs. GPU)
@@ -12,10 +14,10 @@ On the Raspberry Pi Zero (BCM2835), work is strictly separated across three hard
 
 ```mermaid
 flowchart LR
-    KBD["Keyboard (UART)\nW/S/A/D/F/E/R"] --> ARM_IN["ARM1176 CPU\nPatch live input pins into\n2 trailing I_PCM MBs of Frame 1\n(static demos skip this)"]
-    ARM_IN -- "VCHIQ / MMAL\nCompressed H.264\n(16..48 frames/tick)" --> H264["Broadcom VideoCore IV\nH.264 Video Decoder\n(ril.video_decode)\nALL Logic, CPUs, NNs,\n3D Raycasting, AI & Physics"]
-    H264 -- "Shared DMA RAM\nDecoded Y Plane\n(0 or 127 luma pixels)" --> ARM_OUT["ARM1176 CPU\nPassively sample state bits\n& blit readable HDMI HUD /\nDOOM1.WAD textures"]
-    ARM_OUT -- "Double-Buffered\n32-bpp Framebuffer" --> DISP["VideoCore IV Display\n(Passive 2D HDMI Scanout)\n0 Shaders / 0 OpenGL / 0 QPU"]
+    KBD["Keyboard (UART)<br/>W/S/A/D/F/E/R"] --> ARM_IN["ARM1176 CPU<br/>Patch live input pins into<br/>2 trailing I_PCM MBs of Frame 1<br/>(static demos skip this)"]
+    ARM_IN -- "VCHIQ / MMAL<br/>Compressed H.264<br/>(16..48 frames/tick)" --> H264["Broadcom VideoCore IV<br/>H.264 Video Decoder<br/>(ril.video_decode)<br/>ALL Logic, CPUs, NNs,<br/>3D Raycasting, AI & Physics"]
+    H264 -- "Shared DMA RAM<br/>Decoded Y Plane<br/>(0 or 127 luma pixels)" --> ARM_OUT["ARM1176 CPU<br/>Passively sample state bits<br/>& blit readable HDMI HUD /<br/>DOOM1.WAD textures"]
+    ARM_OUT -- "Double-Buffered<br/>32-bpp Framebuffer" --> DISP["VideoCore IV Display<br/>(Passive 2D HDMI Scanout)<br/>0 Shaders / 0 OpenGL / 0 QPU"]
     DISP --> HDMI["640x480 HDMI Monitor"]
 ```
 
@@ -50,14 +52,24 @@ In H.264 `B_8x8` / `B_16x16` macroblocks, an integer **motion vector `(dx, dy)`*
 
 ### Step 3 — Weighted Prediction + Clamping Are Universal Logic Gates & Hardware ReLU
 H.264 Main Profile includes a `PredWeightTable` that scales and offsets predicted pixels and clamps the result to `[0, 255]` (`Clip1Y`):
+
 - **Digital `NOT` gate (`PRED_L0`, `w = -2, o = 127`):**
-  $$\operatorname{Clip1Y}(-2A + 127) = \begin{cases} 127 & \text{if } A = 0 \\ 0 & \text{if } A = 127 \end{cases} = \text{NOT}(A)$$
+
+```math
+\mathrm{Clip1Y}(-2A + 127) = \begin{cases} 127 & \text{if } A = 0 \\ 0 & \text{if } A = 127 \end{cases} = \mathrm{NOT}(A)
+```
+
 - **Universal 2-Input `NOR` gate (`PRED_BI`, `w_0 = -2, w_1 = -2, o = 127`):**
-  $$\operatorname{Clip1Y}\!\left(\frac{-2A - 2B + 1}{2} + 127\right) = \operatorname{Clip1Y}(127 - A - B) = \text{NOR}(A, B)$$
+
+```math
+\mathrm{Clip1Y}\left(\frac{-2A - 2B + 1}{2} + 127\right) = \mathrm{Clip1Y}(127 - A - B) = \mathrm{NOR}(A, B)
+```
+
   Because **`NOR` is functionally complete**, any combinational or sequential circuit—adders, multiplexers, CPUs, raycasters—compiles directly into H.264 B-frames.
+
 - **Native Neural Network Math (`07_nn`):**
-  - `PRED_BI` with `w_0 = 2, w_1 = 2` builds **binary adder trees** $\operatorname{Clip1Y}(A + B)$.
-  - `PRED_BI` with `w_0 = 2, w_1 = -2` executes **exact hardware $\operatorname{ReLU}(P - N) = \operatorname{Clip1Y}(P - N)$ in a single video frame!**
+  - `PRED_BI` with `w_0 = 2, w_1 = 2` builds **binary adder trees**: $\mathrm{Clip1Y}(A + B)$.
+  - `PRED_BI` with `w_0 = 2, w_1 = -2` executes **exact hardware ReLU** in a single video frame: $\mathrm{ReLU}(P - N) = \mathrm{Clip1Y}(P - N)$.
 
 ### Step 4 — Frame 0 vs. Frames `1..K` (The Hardware Clock Loop)
 Every circuit compiles into a **2-part bitstream**:
