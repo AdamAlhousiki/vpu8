@@ -23,9 +23,9 @@ uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4
 | **`0:00 – 0:50`** | **The Trick, Video Compiler & Pi Pipeline** | 3-sentence foundation + how `.h264` circuits are built & flashed |
 | **`0:50 – 1:40`** | **Demo 1 — VPU-8 CPU + `[X]` Gate X-Ray** (`04_vpu8`) | Live decryption + swapping programs on 1 static loop + seeing the hidden gate frames flash! |
 | **`1:40 – 2:20`** | **Demo 2 — Playable Verilog Pong** (`06_pong`) | Proves real-time live input (`W`/`S`) via 2 `I_PCM` macroblocks—impossible to pre-record |
-| **`2:20 – 3:20`** | **Demo 3 — Genuine 32-Bit RISC-V (`RV32E`) CPU** (`08_riscv`) | Live 32-bit RISC-V disassembler, 16×32-bit regs, Decrypt / Fibonacci / Primes on 1 static loop! |
-| **`3:20 – 4:30`** | **Demo 4 — Real `DOOM1.WAD` `E1M1: Hangar`** (`11_doom_e1m1`) | Playable 1993 E1M1 (`19,097` gates): walk, shoot Zombiemen, open `BIGDOOR2` (`[E]`), `[X]` Ray X-Ray! |
-| **`4:30 – 5:00`** | **Mic-Drop Finale — AI Plays DOOM `.mp4`** (`ai_doom.mp4`) | Open a plain `.mp4` in QuickTime: neural net playing 3D DOOM with zero Pi, zero CPU, zero inputs! |
+| **`2:20 – 3:15`** | **Demo 3 — Genuine 32-Bit RISC-V (`RV32E`) CPU** (`08_riscv`) | Live 32-bit RISC-V disassembler, 16×32-bit regs, Decrypt / Fibonacci / Primes on 1 static loop! |
+| **`3:15 – 4:15`** | **Demo 4 — Real `DOOM1.WAD` `E1M1: Hangar`** (`11_doom_e1m1`) | Playable 1993 E1M1 (`19,097` gates): walk, shoot Zombiemen, open `BIGDOOR2` (`[E]`), `[X]` Ray X-Ray! |
+| **`4:15 – 5:00`** | **Demo 5 (Finale) — Autonomous AI Playing 3D DOOM** (`10_ai_doom`) | Live on Pi Zero HDMI + QuickTime `.mp4`: neural net (`17→8→4`) playing 3D DOOM in 1 static video (`0` inputs!) |
 
 ---
 
@@ -111,7 +111,7 @@ uv run tools/pi_play.py demos/06_pong/main.bin
 
 ---
 
-## `2:20 – 3:20` — Demo 3: Genuine 32-Bit RISC-V (`RV32E`) Processor (`demos/08_riscv`)
+## `2:20 – 3:15` — Demo 3: Genuine 32-Bit RISC-V (`RV32E`) Processor (`demos/08_riscv`)
 
 ```bash
 uv run tools/pi_play.py demos/08_riscv/main.bin
@@ -134,7 +134,7 @@ uv run tools/pi_play.py demos/08_riscv/main.bin
 
 ---
 
-## `3:20 – 4:30` — Demo 4: Real 1993 `DOOM1.WAD` `E1M1: Hangar` (`demos/11_doom_e1m1`)
+## `3:15 – 4:15` — Demo 4: Real 1993 `DOOM1.WAD` `E1M1: Hangar` (`demos/11_doom_e1m1`)
 
 ```bash
 uv run tools/pi_play.py demos/11_doom_e1m1/main.bin
@@ -161,16 +161,28 @@ uv run tools/pi_play.py demos/11_doom_e1m1/main.bin
 
 ---
 
-## `4:30 – 5:00` — Mic-Drop Finale: AI Playing DOOM in a Plain `.mp4` (`ai_doom.mp4`)
+## `4:15 – 5:00` — Demo 5 (Finale): Autonomous AI Playing 3D DOOM (`demos/10_ai_doom`)
 
 ```bash
-open ai_doom.mp4
-# (Or generate + open on the spot:)
-uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify && open ai_doom.mp4
+uv run tools/pi_play.py demos/10_ai_doom/main.bin
 ```
-- **What you see in QuickTime (no Pi, no C code, zero keyboard inputs!):**
-  - A **100% static looping H.264 video** (`demos/10_ai_doom`, `8,665` gates) that fuses a 24-column 3D DOOM raycaster, a **trained 2-layer recurrent neural network (`17 → 8 → 4`)** steering the player, and a **self-rendered glowing `24×8` 3D corridor right at the bottom of the raw video frame**.
-- **Closing line:** *"What you're watching in QuickTime right now is not a screen recording. There is no CPU code running a game or an AI. Playing this `.mp4` IS the neural network seeing the 3D dungeon, deciding where to move and shoot, and rendering the next 3D frame—purely inside Apple's H.264 video decoder."*
+*(Upload time: ~14s)*
+
+- **What you see on HDMI:**
+  - **Left (3D Viewport):** Live autonomous 24-column 3D dungeon exploration + plasma blaster combat—with **zero keyboard inputs and zero ARM AI**.
+  - **On-Silicon Neural Network Brain Panel:** Live hidden neurons **`H0..H7`**, recurrent turn-memory neuron **`MEM`**, and **`[FWD] / [LEFT] / [RIGHT] / [FIRE]`** action pills—all read straight out of the decoded H.264 pixels!
+  - **Right:** 2D ray minimap + raw `480×320` H.264 silicon frame—**point to the very bottom rows of the raw H.264 frame**, where H.264 gates self-render a glowing **`24×8` 3D corridor** directly inside the video pixels!
+- **Live actions (30 seconds):**
+  1. Watch the on-silicon neural network (`17 → 8 → 4`, `98.7%` policy accuracy) navigate corners, avoid walls, and fire automatically (`8,665` `NOT`/`NOR` gates, `0` `I_PCM` inputs!).
+  2. Tap **`[X]`** (Ray-March X-Ray) or `[SPACE]` / `[S]` (single-step 1 3D frame) to show each AI decision happening inside the video loop.
+  3. Press **`Ctrl-C`** to exit, then open the standalone `.mp4` in QuickTime for the final mic-drop:
+- **Video preview on Mac (no Pi — the QuickTime mic-drop!):**
+  ```bash
+  open ai_doom.mp4
+  # (Or generate + open on the spot:)
+  uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify && open ai_doom.mp4
+  ```
+- **Closing line:** *"What you just saw on the Pi—and what's playing in QuickTime right now—is ONE 100% static looping H.264 video with zero inputs and zero CPU code. Decoding the video IS the 3D raycaster, the neural network deciding where to move and shoot, and the glowing 3D corridor rendering itself."*
 
 ---
 
@@ -199,5 +211,3 @@ uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4
   - Mac preview: `uv run tools/export_video.py --demo nn --digit all --out nn.h264 --mp4 nn.mp4 --verify && open nn.mp4`
 - **`demos/09_doom/main.bin`** — Playable 24-Column 3D DOOM Raycaster (`8,123` gates)
   - Mac preview: `uv run tools/export_video.py --demo doom --ticks 96 --out doom.h264 --mp4 doom.mp4 --verify && open doom.mp4`
-- **`demos/10_ai_doom/main.bin`** — Live Pi Zero HDMI version of AI-Plays-DOOM showing all 8 hidden neurons (`H0..H7`) and action pills (`FWD/LEFT/RIGHT/FIRE`) read straight from H.264 pixels!
-  - Mac preview: `uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify && open ai_doom.mp4`
