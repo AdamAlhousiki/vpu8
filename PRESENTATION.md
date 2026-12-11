@@ -80,6 +80,10 @@ uv run tools/pi_play.py demos/04_vpu8/main.bin
   2. Press **`[2]`** to switch to **Fibonacci** — say: *"Frames 1 through 48 are literally the exact same static video loop; only Frame 0's starting RAM changed."*
   3. Press **`[X]` (Gate X-Ray Mode)** — say: *"Normally HDMI only shows the clean save-state Frame 48. X-Ray slows down to reveal Frames 1 through 47 actually computing inside the video decoder!"*
 - Press **`Ctrl-C`** to exit.
+- **Video preview on Mac (no Pi):**
+  ```bash
+  uv run tools/export_video.py --demo vpu8-decrypt --ticks 1200 --out vpu8.h264 --mp4 vpu8.mp4 --verify && open vpu8.mp4
+  ```
 
 *(Optional gentler opener if you have 30 extra seconds: `demos/01_life/main.bin` shows a 16-frame Gosper Glider Gun, or `demos/03_verilog/main.bin` shows a Verilog 7-segment counter literally drawing its own glowing digit in H.264 pixels!)*
 
@@ -100,6 +104,10 @@ uv run tools/pi_play.py demos/06_pong/main.bin
   2. Press **`W` / `S`** to immediately take over Player 1 live!
   3. Say: *"This proves it cannot be pre-recorded video. Every keystroke patches just 2 tiny raw `I_PCM` macroblocks at the end of Frame 1—Frames 2 through 32 stay 100% static—and the H.264 decoder computes ball physics, paddle collision, AI, and scoring."*
 - Press **`Ctrl-C`** to exit.
+- **Video preview on Mac (no Pi):**
+  ```bash
+  uv run tools/export_video.py --demo pong --ticks 120 --out pong.h264 --mp4 pong.mp4 --verify && open pong.mp4
+  ```
 
 ---
 
@@ -119,6 +127,10 @@ uv run tools/pi_play.py demos/08_riscv/main.bin
   3. Tap **`[X]`** briefly to flash Gate X-Ray mode.
 - **Killer line:** *"Using a SERV-inspired 1-bit bit-serial ALU and zero-gate motion-vector register/RAM rotation, we fit a genuine 32-bit RISC-V processor into just `1,722` `NOT`/`NOR` gates—and all three RISC-V programs run on the exact same static 48-frame H.264 video loop."*
 - Press **`Ctrl-C`** to exit.
+- **Video preview on Mac (no Pi):**
+  ```bash
+  uv run tools/export_video.py --demo riscv-fib --ticks 3900 --out rv32_fib.h264 --mp4 rv32_fib.mp4 --verify && open rv32_fib.mp4
+  ```
 
 ---
 
@@ -142,6 +154,10 @@ uv run tools/pi_play.py demos/11_doom_e1m1/main.bin
   2. Press **`W`/`A`/`S`/`D`** to take over, **`F`** to fire your pistol, and walk up to `BIGDOOR2` and press **`E`** to slide it open into the blue Computer Room!
   3. Tap **`[X]` (Ray-March X-Ray)** for 5 seconds so everyone sees all 24 H.264 rays marching step-by-step across the E1M1 automap!
 - Press **`Ctrl-C`** to exit.
+- **Video preview on Mac (no Pi):**
+  ```bash
+  uv run tools/export_video.py --demo e1m1 --ticks 240 --out e1m1.h264 --mp4 e1m1.mp4 --verify && open e1m1.mp4
+  ```
 
 ---
 
@@ -149,6 +165,8 @@ uv run tools/pi_play.py demos/11_doom_e1m1/main.bin
 
 ```bash
 open ai_doom.mp4
+# (Or generate + open on the spot:)
+uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify && open ai_doom.mp4
 ```
 - **What you see in QuickTime (no Pi, no C code, zero keyboard inputs!):**
   - A **100% static looping H.264 video** (`demos/10_ai_doom`, `8,665` gates) that fuses a 24-column 3D DOOM raycaster, a **trained 2-layer recurrent neural network (`17 → 8 → 4`)** steering the player, and a **self-rendered glowing `24×8` 3D corridor right at the bottom of the raw video frame**.
@@ -170,8 +188,16 @@ open ai_doom.mp4
 ## Bonus Demos (If You Have Extra Time or Someone Asks)
 
 - **`demos/01_life/main.bin`** — Conway's Game of Life (`16` f/gen, Gosper Glider Gun + Pulsar)
+  - Mac preview: `uv run tools/export_video.py --demo life --ticks 60 --out life.h264 --mp4 life.mp4 --verify && open life.mp4`
 - **`demos/02_wireworld/main.bin`** — Wireworld Forward/Reverse Diodes + Dual-Clock XOR Gate
+  - Mac preview: `uv run tools/export_video.py --demo wireworld --ticks 60 --out ww.h264 --mp4 ww.mp4 --verify && open ww.mp4`
 - **`demos/03_verilog/main.bin`** — Real Verilog `.v` compiler (`[1]` self-rendered 7-seg counter, `[2]` 16-bit Simon block cipher)
+  - Mac preview: `uv run tools/export_video.py --demo verilog-7seg --ticks 20 --out 7seg.h264 --mp4 7seg.mp4 --verify && open 7seg.mp4`
 - **`demos/05_cluster/main.bin`** — 4-Core Parallel VPU-8 SIMD Cluster (4 CPUs in 1 `640×480` video stream)
+  - Mac preview: `uv run tools/export_video.py --demo vpu8-cluster --ticks 600 --out cluster.h264 --mp4 cluster.mp4 --verify && open cluster.mp4`
 - **`demos/07_nn/main.bin`** — 16-Frame Native Neural Network NPU (press **`0`..`9`** to classify handwritten digits using single-frame hardware `ReLU`!)
+  - Mac preview: `uv run tools/export_video.py --demo nn --digit all --out nn.h264 --mp4 nn.mp4 --verify && open nn.mp4`
+- **`demos/09_doom/main.bin`** — Playable 24-Column 3D DOOM Raycaster (`8,123` gates)
+  - Mac preview: `uv run tools/export_video.py --demo doom --ticks 96 --out doom.h264 --mp4 doom.mp4 --verify && open doom.mp4`
 - **`demos/10_ai_doom/main.bin`** — Live Pi Zero HDMI version of AI-Plays-DOOM showing all 8 hidden neurons (`H0..H7`) and action pills (`FWD/LEFT/RIGHT/FIRE`) read straight from H.264 pixels!
+  - Mac preview: `uv run tools/export_video.py --demo ai-doom --ticks 480 --out ai_doom.h264 --mp4 ai_doom.mp4 --fps 30 --verify && open ai_doom.mp4`
